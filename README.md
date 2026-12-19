@@ -4,7 +4,38 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
 
 ## 安装与启动
 
-使用当前稳定版 Rust 构建。先安装带运行时 API 支持的 sing-box，或在 boxtui 的设置页下载官方内核。
+一键安装会识别 x86-64 或 ARM64，从 [GitHub Releases](https://github.com/unkindledfire/singbox-tui/releases/latest) 下载对应产物并校验 SHA-256。安装到当前用户目录，无需管理员权限。
+
+**Linux／WSL**
+
+```sh
+(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSLo "$installer" https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.sh && sh "$installer")
+```
+
+安装后运行 `"$HOME/.local/bin/boxtui"`。可用 `--version v1.0.0` 固定版本，或用 `--install-dir PATH` 指定目录。
+
+**Windows PowerShell**
+
+```powershell
+& {
+    $installer = Join-Path $env:TEMP "boxtui-install-$([guid]::NewGuid()).ps1"
+    try {
+        Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.ps1' -OutFile $installer -ErrorAction Stop
+        Unblock-File -LiteralPath $installer -ErrorAction Stop
+        powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $installer
+    } finally {
+        Remove-Item -LiteralPath $installer -ErrorAction SilentlyContinue
+    }
+}
+```
+
+安装后运行 `& "$env:LOCALAPPDATA\Programs\boxtui\boxtui.exe"`。可用 `-Version v1.0.0` 固定版本，或用 `-InstallDir PATH` 指定目录。
+
+启动 boxtui 前可准备带运行时 API 支持的 sing-box。也可先启动 boxtui，在设置页按 `u` 检查更新、`U` 下载官方内核。
+
+**从源码构建**
+
+使用当前稳定版 Rust。
 
 ```bash
 cargo build --release --locked
