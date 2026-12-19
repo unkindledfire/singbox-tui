@@ -1,0 +1,254 @@
+mod clash_api;
+mod config;
+mod core;
+mod management;
+mod platform;
+mod sub;
+mod ui;
+
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use futures_util::FutureExt;
+use tokio::sync::mpsc;
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> ExitCode {
+    let result = match config::load(config::Cli::parse()) {
+        Ok(settings) => run(settings).await,
+        Err(error) => Err(error),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("boxtui: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(settings: config::Settings) -> Result<()> {
+    let mut signals = Signals::register().context("registering shutdown signals")?;
+    let (commands, command_rx) = mpsc::channel(16);
+    let (events, event_rx) = mpsc::channel(256);
+    let (shutdown, shutdown_rx) = mpsc::channel(1);
+
+    // The hook requests cleanup while unwinding is still in progress.
+    let panic_shutdown = shutdown.clone();
+    let default_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let _ = panic_shutdown.try_send(());
+        default_hook(info);
+    }));
+
+    let config_path = settings.config_path.clone();
+    let (runtime_commands, runtime_rx) = mpsc::channel(32);
+    let (runtime_events, runtime_event_rx) = mpsc::channel(256);
+    let (lifecycle, lifecycle_rx) = mpsc::channel(16);
+    let (management_commands, management_rx) = mpsc::channel(32);
+    let (management_events, management_event_rx) = mpsc::channel(32);
+    let options = management::runtime_options(&settings);
+    let mut services = ui::Services::new(
+        runtime_commands.clone(),
+        runtime_event_rx,
+        management_commands.clone(),
+        management_event_rx,
+    );
+    let mut controller = tokio::spawn(clash_api::run(
+        runtime_rx,
+        lifecycle_rx,
+        runtime_events,
+        options,
+    ));
+    let mut manager = tokio::spawn(management::run(
+        settings.clone(),
+        management_rx,
+        commands.clone(),
+        runtime_commands,
+        management_events,
+    ));
+    let mut worker = tokio::spawn(core::run(
+        settings,
+        command_rx,
+        events,
+        shutdown_rx,
+        lifecycle,
+    ));
+    let mut event_rx = event_rx;
+    let mut worker_result = None;
+    let mut ui_result = None;
+    let mut manager_joined = false;
+    let mut controller_joined = false;
+    loop {
+        let mut output = match ui::Output::start() {
+            Ok(output) => output,
+            Err(error) => {
+                ui_result = Some(Ok(Err(error)));
+                break;
+            }
+        };
+        let outcome = tokio::select! {
+            result = AssertUnwindSafe(ui::run(&commands, &mut event_rx, config_path.clone(), &mut output, &mut services)).catch_unwind() => Some(result),
+            () = signals.wait() => None,
+            result = &mut worker => {
+                worker_result = Some(result);
+                None
+            },
+            result = &mut manager => {
+                manager_joined = true;
+                Some(Ok(Err(early_exit(result, "configuration manager"))))
+            },
+            result = &mut controller => {
+                controller_joined = true;
+                Some(Ok(Err(early_exit(result, "runtime controller"))))
+            },
+        };
+        match outcome {
+            Some(Ok(Ok(Some(path)))) => {
+                if let Err(error) = output.finish().await {
+                    ui_result = Some(Ok(Err(error)));
+                    break;
+                }
+                let result = tokio::select! {
+                    result = edit_file(&path) => result,
+                    () = signals.wait() => break,
+                    result = &mut worker => {
+                        worker_result = Some(result);
+                        break;
+                    },
+                };
+                let command = match result {
+                    Ok(()) => management::Command::EditorFinished,
+                    Err(error) => management::Command::EditorFailed(format!("{error:#}")),
+                };
+                let _ = management_commands.try_send(command);
+            }
+            outcome => {
+                // Cancel the supervisor before waiting for a possibly backlogged terminal.
+                let _ = shutdown.try_send(());
+                ui_result = outcome.map(|result| result.map(|result| result.map(|_| ())));
+                if let Err(error) = output.finish().await
+                    && ui_result
+                        .as_ref()
+                        .is_none_or(|result| matches!(result, Ok(Ok(()))))
+                {
+                    ui_result = Some(Ok(Err(error)));
+                }
+                break;
+            }
+        }
+    }
+
+    let _ = shutdown.try_send(());
+    drop(event_rx);
+    drop(services);
+    manager.abort();
+    controller.abort();
+    tokio::join!(
+        async {
+            if !manager_joined {
+                let _ = manager.await;
+            }
+        },
+        async {
+            if !controller_joined {
+                let _ = controller.await;
+            }
+        },
+    );
+    let cleanup = match worker_result {
+        Some(result) => result,
+        None => worker.await,
+    }
+    .context("kernel supervisor failed")?;
+    match ui_result {
+        Some(Ok(result)) => result.and(cleanup),
+        Some(Err(payload)) => panic::resume_unwind(payload),
+        None => cleanup,
+    }
+}
+
+fn early_exit(result: Result<Result<()>, tokio::task::JoinError>, service: &str) -> anyhow::Error {
+    match result {
+        Ok(Ok(())) => anyhow::anyhow!("{service} stopped"),
+        Ok(Err(error)) => error.context(format!("{service} failed")),
+        Err(error) => anyhow::Error::new(error).context(format!("{service} failed")),
+    }
+}
+
+async fn edit_file(path: &Path) -> Result<()> {
+    let value = std::env::var("EDITOR")
+        .or_else(|_| std::env::var("VISUAL"))
+        .unwrap_or_else(|_| if cfg!(windows) { "notepad" } else { "vi" }.into());
+    let words = shell_words::split(&value).context("Invalid EDITOR command")?;
+    let (program, args) = words.split_first().context("Set EDITOR to an executable")?;
+    let status = tokio::process::Command::new(program)
+        .args(args)
+        .arg(path)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .context("Launching editor")?;
+    anyhow::ensure!(status.success(), "Editor exited with {status}");
+    Ok(())
+}
+
+#[cfg(unix)]
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn register() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.terminate.recv() => {},
+            _ = self.hangup.recv() => {},
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Signals {
+    interrupt: tokio::signal::windows::CtrlC,
+    console_break: tokio::signal::windows::CtrlBreak,
+    console_close: tokio::signal::windows::CtrlClose,
+}
+
+#[cfg(windows)]
+impl Signals {
+    fn register() -> std::io::Result<Self> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+        Ok(Self {
+            interrupt: ctrl_c()?,
+            console_break: ctrl_break()?,
+            console_close: ctrl_close()?,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.console_break.recv() => {},
+            _ = self.console_close.recv() => {},
+        }
+    }
+}

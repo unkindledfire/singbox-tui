@@ -1,0 +1,889 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::LazyLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    fs::OpenOptions,
+    io::AsyncWriteExt,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::{self, MissedTickBehavior},
+};
+
+use crate::{
+    clash_api,
+    config::{
+        Settings,
+        profiles::{self, Entry, Library, Rendered},
+        write_atomic,
+    },
+    core, platform,
+    sub::{Store, Subscription},
+};
+
+pub use crate::config::profiles::Template;
+
+pub enum Command {
+    AddSubscription,
+    EditSubscription(usize),
+    SaveSubscription { index: Option<usize>, text: String },
+    RemoveSubscription(usize),
+    ToggleSubscription(usize),
+    RefreshSubscription(usize),
+    ImportLocal(String),
+    CreateProfile(String),
+    EditProfile(usize),
+    EditRaw(usize),
+    ActivateProfile(usize),
+    RemoveProfile(usize),
+    Preview,
+    EditTemplate(Template),
+    EditSettings,
+    EditorFinished,
+    EditorFailed(String),
+    ToggleLan,
+    ToggleTun,
+    ToggleSystemProxy,
+    CheckUpdate,
+    InstallUpdate,
+    Rollback,
+    ExportLogs(String),
+}
+
+pub enum Event {
+    Snapshot(Snapshot),
+    Notice(Result<String, String>),
+    Busy(bool),
+    Form {
+        title: String,
+        text: String,
+        index: Option<usize>,
+    },
+    Preview(String),
+    EditFile(PathBuf),
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub subscriptions: Vec<SubscriptionSummary>,
+    pub profiles: Vec<ProfileSummary>,
+    pub active_profile: Option<String>,
+    pub data_dir: String,
+    pub mixed_port: u16,
+    pub api_port: u16,
+    pub has_api_secret: bool,
+    pub delay_url: String,
+    pub refresh_seconds: u64,
+    pub kernel: String,
+    pub lan: bool,
+    pub tun: bool,
+    pub system_proxy: bool,
+    pub local_nodes: usize,
+    pub release: Option<String>,
+}
+
+pub struct SubscriptionSummary {
+    pub name: String,
+    pub enabled: bool,
+    pub nodes: usize,
+    pub used: u64,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+}
+
+pub struct ProfileSummary {
+    pub name: String,
+    pub active: bool,
+    pub raw: bool,
+}
+
+struct Manager {
+    settings: Settings,
+    store: Store,
+    store_path: PathBuf,
+    library: Library,
+    profiles: Vec<Entry>,
+    active: Option<String>,
+    rendered: Option<Rendered>,
+    release: Option<platform::Release>,
+    proxy: platform::SystemProxy,
+    requests: mpsc::Sender<core::Command>,
+    runtime: mpsc::Sender<clash_api::Command>,
+    events: mpsc::Sender<Event>,
+    editor: Option<Editing>,
+    refreshes: JoinSet<Refresh>,
+    refresh_times: HashMap<String, Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum Editing {
+    Settings,
+    Config,
+}
+
+struct Refresh {
+    source: Source,
+    result: Result<Subscription>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Source {
+    name: String,
+    url: String,
+    user_agent: Option<String>,
+    proxy: Option<String>,
+}
+
+impl From<&Subscription> for Source {
+    fn from(subscription: &Subscription) -> Self {
+        Self {
+            name: subscription.name.clone(),
+            url: subscription.url.clone(),
+            user_agent: subscription.user_agent.clone(),
+            proxy: subscription.proxy.clone(),
+        }
+    }
+}
+
+impl Source {
+    fn matches(&self, item: &Subscription) -> bool {
+        self.name == item.name
+            && self.url == item.url
+            && self.user_agent == item.user_agent
+            && self.proxy == item.proxy
+    }
+}
+
+pub async fn run(
+    settings: Settings,
+    mut commands: mpsc::Receiver<Command>,
+    requests: mpsc::Sender<core::Command>,
+    runtime: mpsc::Sender<clash_api::Command>,
+    events: mpsc::Sender<Event>,
+) -> Result<()> {
+    let store_path = settings.data_dir.join("subscriptions.json");
+    let store = Store::load(&store_path)?;
+    let library = Library::new(&settings.data_dir);
+    library.init()?;
+    std::fs::create_dir_all(settings.data_dir.join("logs"))?;
+    let mut profiles = library.list()?;
+    let mut selected = if settings.explicit_config {
+        None
+    } else {
+        library.active()?
+    };
+    if selected.is_none()
+        && !settings.config_path.try_exists()?
+        && profiles.is_empty()
+        && !settings.explicit_config
+    {
+        library.create("Default")?;
+        profiles = library.list()?;
+        selected = Some("Default".into());
+    }
+
+    let mut manager = Manager {
+        settings,
+        store,
+        store_path,
+        library,
+        profiles,
+        active: None,
+        rendered: None,
+        release: None,
+        proxy: platform::SystemProxy::default(),
+        requests,
+        runtime,
+        events,
+        editor: None,
+        refreshes: JoinSet::new(),
+        refresh_times: HashMap::new(),
+    };
+    if let Some(name) = selected {
+        match manager.profiles.iter().position(|item| item.name == name) {
+            Some(index) => {
+                if let Err(error) = manager.activate(index).await {
+                    manager.notice(Err(error)).await;
+                }
+            }
+            None => {
+                manager
+                    .notice(Err(anyhow::anyhow!("Active profile is missing")))
+                    .await
+            }
+        }
+    }
+    manager.snapshot().await;
+
+    let mut tick = time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            request = commands.recv() => {
+                let Some(request) = request else { break };
+                let busy = matches!(request, Command::ActivateProfile(_) | Command::EditorFinished |
+                    Command::ToggleTun | Command::ToggleLan | Command::CheckUpdate | Command::InstallUpdate |
+                    Command::Rollback);
+                if busy {
+                    manager.send(Event::Busy(true)).await;
+                }
+                match manager.dispatch(request).await {
+                    Ok(Some(message)) => manager.notice(Ok(message)).await,
+                    Err(error) => manager.notice(Err(error)).await,
+                    Ok(None) => {}
+                }
+                manager.snapshot().await;
+                manager.send(Event::Busy(!manager.refreshes.is_empty())).await;
+            }
+            completion = manager.refreshes.join_next(), if !manager.refreshes.is_empty() => {
+                if let Some(Ok(refresh)) = completion {
+                    let result = manager.complete_refresh(refresh);
+                    manager.notice(result).await;
+                }
+                manager.snapshot().await;
+                manager.send(Event::Busy(!manager.refreshes.is_empty())).await;
+            }
+            _ = tick.tick() => {
+                for index in manager.store.due(unix_now()) {
+                    if manager.refreshes.len() >= 4 {
+                        break;
+                    }
+                    let name = &manager.subscription(index)?.name;
+                    if manager.refresh_times.get(name).is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
+                        manager.refresh(index)?;
+                    }
+                }
+                if !manager.refreshes.is_empty() {
+                    manager.send(Event::Busy(true)).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Manager {
+    async fn dispatch(&mut self, request: Command) -> Result<Option<String>> {
+        let message = match request {
+            Command::AddSubscription => {
+                self.form(None, SubscriptionForm::from(&Subscription::default()))
+                    .await?;
+                return Ok(None);
+            }
+            Command::EditSubscription(index) => {
+                let form = SubscriptionForm::from(self.subscription(index)?);
+                self.form(Some(index), form).await?;
+                return Ok(None);
+            }
+            Command::SaveSubscription { index, text } => {
+                let form: SubscriptionForm = toml::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("Invalid subscription TOML"))?;
+                let mut updated = self.store.clone();
+                updated.upsert(index, form.into())?;
+                self.persist(updated)?;
+                if let Some(index) = index.or_else(|| self.store.subscriptions.len().checked_sub(1))
+                    && self.subscription(index)?.enabled
+                    && let Err(error) = self.refresh(index)
+                {
+                    self.notice(Err(error)).await;
+                }
+                "Subscription saved".into()
+            }
+            Command::RemoveSubscription(index) => {
+                let mut updated = self.store.clone();
+                updated.remove(index)?;
+                self.persist(updated)?;
+                "Subscription removed".into()
+            }
+            Command::ToggleSubscription(index) => {
+                let mut updated = self.store.clone();
+                let subscription = updated
+                    .subscriptions
+                    .get_mut(index)
+                    .context("Subscription is missing")?;
+                subscription.enabled = !subscription.enabled;
+                self.persist(updated)?;
+                "Subscription updated".into()
+            }
+            Command::RefreshSubscription(index) => {
+                self.refresh(index)?;
+                return Ok(None);
+            }
+            Command::ImportLocal(text) => {
+                let mut updated = self.store.clone();
+                let count = updated.import_local(&text)?;
+                self.persist(updated)?;
+                format!("Imported {count} local outbounds")
+            }
+            Command::CreateProfile(name) => {
+                self.library.create(&name)?;
+                self.profiles = self.library.list()?;
+                "Profile created".into()
+            }
+            Command::EditProfile(index) => {
+                let file = self.entry(index)?.path.clone();
+                self.edit(file, Editing::Config).await;
+                return Ok(None);
+            }
+            Command::EditRaw(index) => {
+                let entry = self.entry(index)?;
+                let file = entry
+                    .raw_path(&entry.read()?)
+                    .context("This profile has no raw_config")?;
+                self.edit(file, Editing::Config).await;
+                return Ok(None);
+            }
+            Command::ActivateProfile(index) => {
+                self.activate(index).await?;
+                "Profile applied".into()
+            }
+            Command::RemoveProfile(index) => {
+                let entry = self.entry(index)?;
+                ensure!(
+                    self.active.as_deref() != Some(&entry.name),
+                    "Switch away from the active profile first"
+                );
+                std::fs::remove_file(&entry.path)?;
+                self.profiles = self.library.list()?;
+                "Profile removed".into()
+            }
+            Command::Preview => {
+                let rendered = self.render_active()?;
+                self.send(Event::Preview(profiles::redact_config(&rendered.bytes)?))
+                    .await;
+                return Ok(None);
+            }
+            Command::EditTemplate(template) => {
+                self.edit(
+                    self.library.templates.join(template.filename()),
+                    Editing::Config,
+                )
+                .await;
+                return Ok(None);
+            }
+            Command::EditSettings => {
+                self.edit(self.settings.settings_path.clone(), Editing::Settings)
+                    .await;
+                return Ok(None);
+            }
+            Command::EditorFinished => {
+                if let Some(editing) = self.editor.take() {
+                    self.editor_finished(editing).await?;
+                }
+                "Edits loaded".into()
+            }
+            Command::EditorFailed(error) => {
+                self.editor = None;
+                anyhow::bail!("{error}");
+            }
+            Command::ToggleLan => {
+                self.toggle_network(true).await?;
+                "LAN setting applied".into()
+            }
+            Command::ToggleTun => {
+                self.toggle_network(false).await?;
+                "TUN setting applied".into()
+            }
+            Command::ToggleSystemProxy => {
+                let (mixed_port, _, _) = self.network();
+                if let Some(commands) = self.proxy.set(mixed_port, !self.proxy.enabled())? {
+                    self.send(Event::Preview(commands)).await;
+                    return Ok(Some("Shell proxy commands generated".into()));
+                }
+                "System proxy setting updated".into()
+            }
+            Command::CheckUpdate => {
+                let release =
+                    platform::latest(self.settings.preferences.download_proxy.as_deref()).await?;
+                let message = format!("Latest stable: {}", release.version);
+                self.release = Some(release);
+                message
+            }
+            Command::InstallUpdate => {
+                let release = self.release.as_ref().context("Check for a release first")?;
+                let path = platform::install(
+                    release,
+                    &self.settings.data_dir.join("bin"),
+                    self.settings.preferences.download_proxy.as_deref(),
+                )
+                .await?;
+                core::verify_kernel(&path).await?;
+                self.settings.save_kernel(path.clone())?;
+                self.requests
+                    .send(core::Command::SetExecutable(Some(path)))
+                    .await?;
+                if self.active.is_none()
+                    && !self.settings.explicit_config
+                    && !self.settings.config_path.try_exists()?
+                    && let Some(index) =
+                        self.profiles.iter().position(|item| item.name == "Default")
+                {
+                    self.activate(index).await?;
+                    "Kernel installed. Press s to start.".into()
+                } else {
+                    "Kernel installed. Restart to use the new version.".into()
+                }
+            }
+            Command::Rollback => {
+                let (reply, result) = oneshot::channel();
+                self.requests.send(core::Command::Rollback(reply)).await?;
+                result.await.context("Kernel controller disconnected")??;
+                self.rendered = None;
+                self.active = None;
+                self.library.select(None)?;
+                self.settings.config_path = self.settings.runtime_dir.join("config.json");
+                "Previous configuration restored".into()
+            }
+            Command::ExportLogs(text) => {
+                let path = self
+                    .settings
+                    .data_dir
+                    .join("logs")
+                    .join(format!("kernel-{}.log", unix_now()));
+                let text = redact_log(&text, &self.settings.preferences.api_secret);
+                write_atomic(&path, text.as_bytes())?;
+                format!("Exported {}", path.display())
+            }
+        };
+        Ok(Some(message))
+    }
+
+    fn persist(&mut self, updated: Store) -> Result<()> {
+        updated.save(&self.store_path)?;
+        self.store = updated;
+        Ok(())
+    }
+
+    fn refresh(&mut self, index: usize) -> Result<()> {
+        let subscription = self.subscription(index)?.clone();
+        ensure!(
+            subscription.enabled,
+            "Enable this subscription before refreshing"
+        );
+        ensure!(self.refreshes.len() < 4, "Subscription refreshes are busy");
+        let source = Source::from(&subscription);
+        let mut store = Store {
+            subscriptions: vec![subscription],
+            ..Store::default()
+        };
+        self.refresh_times
+            .insert(source.name.clone(), Instant::now());
+        self.refreshes.spawn(async move {
+            let result = store.refresh(0).await.and_then(|()| {
+                store
+                    .subscriptions
+                    .pop()
+                    .context("Refreshed subscription is missing")
+            });
+            Refresh { source, result }
+        });
+        Ok(())
+    }
+
+    fn complete_refresh(&mut self, refresh: Refresh) -> Result<String> {
+        let subscription = refresh.result?;
+        let mut updated = self.store.clone();
+        if let Some(current) = updated
+            .subscriptions
+            .iter_mut()
+            .find(|item| item.enabled && refresh.source.matches(item))
+            && current.updated_at <= subscription.updated_at
+        {
+            current.usage = subscription.usage;
+            current.nodes = subscription.nodes;
+            current.updated_at = subscription.updated_at;
+            let message = format!(
+                "{} refreshed · {} outbounds",
+                current.name,
+                current.nodes.len()
+            );
+            self.persist(updated)?;
+            return Ok(message);
+        }
+        Ok("Subscription refresh completed".into())
+    }
+
+    fn subscription(&self, index: usize) -> Result<&Subscription> {
+        self.store
+            .subscriptions
+            .get(index)
+            .context("Subscription is missing")
+    }
+
+    fn entry(&self, index: usize) -> Result<&Entry> {
+        self.profiles.get(index).context("Profile is missing")
+    }
+
+    fn active_entry(&self) -> Result<Option<&Entry>> {
+        match &self.active {
+            Some(name) => self
+                .profiles
+                .iter()
+                .find(|entry| &entry.name == name)
+                .context("Active profile is missing")
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn render_active(&self) -> Result<Rendered> {
+        match self.active_entry()? {
+            Some(entry) => self
+                .library
+                .render(entry, &self.settings.preferences, &self.store),
+            None => profiles::render_raw(
+                &self.settings.config_path,
+                false,
+                &self.settings.preferences,
+            ),
+        }
+    }
+
+    async fn activate(&mut self, index: usize) -> Result<()> {
+        let entry = self.entry(index)?;
+        let name = entry.name.clone();
+        let rendered = self
+            .library
+            .render(entry, &self.settings.preferences, &self.store)?;
+        self.apply(rendered).await?;
+        self.library.select(Some(&name))?;
+        self.active = Some(name);
+        Ok(())
+    }
+
+    async fn apply(&mut self, rendered: Rendered) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(core::Command::Apply(rendered.clone(), reply))
+            .await?;
+        result.await.context("Kernel controller disconnected")??;
+        self.rendered = Some(rendered);
+        Ok(())
+    }
+
+    async fn toggle_network(&mut self, lan: bool) -> Result<()> {
+        let old = self.settings.preferences.clone();
+        let (_, live_lan, live_tun) = self.network();
+        let mut preferences = old.clone();
+        if lan {
+            preferences.allow_lan = !live_lan;
+        } else {
+            preferences.tun = !live_tun;
+            if preferences.tun {
+                platform::check_tun()?;
+            }
+        }
+        let rendered = match self.active_entry()? {
+            Some(entry) if entry.read()?.raw_config.is_none() => {
+                self.library.render(entry, &preferences, &self.store)?
+            }
+            _ => {
+                let mut config = match &self.rendered {
+                    Some(rendered) => rendered.clone(),
+                    None => self.render_active()?,
+                };
+                profiles::toggle_raw(&mut config, &preferences, lan)?;
+                config
+            }
+        };
+        self.apply(rendered).await?;
+        self.settings.preferences = preferences;
+        if let Err(error) = self.settings.save_preferences() {
+            self.settings.preferences = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn edit(&mut self, path: PathBuf, editing: Editing) {
+        self.editor = Some(editing);
+        self.send(Event::EditFile(path)).await;
+    }
+
+    async fn editor_finished(&mut self, editing: Editing) -> Result<()> {
+        if matches!(editing, Editing::Settings) {
+            let mut settings = self.settings.clone();
+            settings.reload()?;
+            if let Some(path) = &settings.sing_box {
+                core::verify_kernel(path).await?;
+            }
+            self.requests
+                .send(core::Command::SetExecutable(settings.sing_box.clone()))
+                .await?;
+            self.runtime
+                .send(clash_api::Command::Configure(runtime_options(&settings)))
+                .await?;
+            self.settings = settings;
+        }
+        self.profiles = self.library.list()?;
+        if self.active.is_some() || self.settings.config_path.try_exists()? {
+            let rendered = self.render_active()?;
+            self.apply(rendered).await?;
+        }
+        Ok(())
+    }
+
+    async fn form(&self, index: Option<usize>, form: SubscriptionForm) -> Result<()> {
+        let text = toml::to_string_pretty(&form)?;
+        let title = if index.is_some() {
+            "Edit subscription"
+        } else {
+            "Add subscription"
+        };
+        self.send(Event::Form {
+            title: title.into(),
+            text,
+            index,
+        })
+        .await;
+        Ok(())
+    }
+
+    fn network(&self) -> (u16, bool, bool) {
+        let preferences = &self.settings.preferences;
+        let default = (
+            preferences.mixed_port,
+            preferences.allow_lan,
+            preferences.tun,
+        );
+        let config = self
+            .rendered
+            .as_ref()
+            .and_then(|rendered| serde_json::from_slice::<serde_json::Value>(&rendered.bytes).ok())
+            .or_else(|| {
+                let bytes = std::fs::read(&self.settings.config_path).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            });
+        let Some(config) = config else { return default };
+        let Some(inbounds) = config["inbounds"].as_array() else {
+            return default;
+        };
+        let mixed = inbounds.iter().find(|inbound| inbound["type"] == "mixed");
+        let port = mixed
+            .and_then(|inbound| inbound["listen_port"].as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(preferences.mixed_port);
+        let lan = mixed
+            .is_some_and(|inbound| matches!(inbound["listen"].as_str(), Some("0.0.0.0" | "::")));
+        let tun = inbounds.iter().any(|item| item["type"] == "tun");
+        (port, lan, tun)
+    }
+
+    async fn snapshot(&self) {
+        let preferences = &self.settings.preferences;
+        let (mixed_port, lan, tun) = self.network();
+        let subscriptions = self
+            .store
+            .subscriptions
+            .iter()
+            .map(|item| {
+                let mut summary = SubscriptionSummary {
+                    name: item.name.clone(),
+                    enabled: item.enabled,
+                    nodes: item.nodes.len(),
+                    used: 0,
+                    total: None,
+                    expire: None,
+                };
+                if let Some(usage) = &item.usage {
+                    summary.used = usage.upload.saturating_add(usage.download);
+                    summary.total = usage.total;
+                    summary.expire = usage.expire;
+                }
+                summary
+            })
+            .collect();
+        let profiles = self
+            .profiles
+            .iter()
+            .map(|entry| ProfileSummary {
+                name: entry.name.clone(),
+                active: self.active.as_ref() == Some(&entry.name),
+                raw: entry
+                    .read()
+                    .is_ok_and(|profile| profile.raw_config.is_some()),
+            })
+            .collect();
+        self.send(Event::Snapshot(Snapshot {
+            subscriptions,
+            profiles,
+            active_profile: self.active.clone(),
+            data_dir: self.settings.data_dir.display().to_string(),
+            mixed_port,
+            api_port: preferences.api_port,
+            has_api_secret: !preferences.api_secret.is_empty(),
+            delay_url: redact_log(&preferences.delay_url, &preferences.api_secret),
+            refresh_seconds: preferences.refresh_seconds,
+            kernel: self
+                .settings
+                .sing_box
+                .as_ref()
+                .map_or_else(|| "PATH".into(), |path| path.display().to_string()),
+            lan,
+            tun,
+            system_proxy: self.proxy.enabled(),
+            local_nodes: self.store.local_nodes.len(),
+            release: self.release.as_ref().map(|release| release.version.clone()),
+        }))
+        .await;
+    }
+
+    async fn send(&self, event: Event) {
+        let _ = self.events.send(event).await;
+    }
+
+    async fn notice(&self, result: Result<String>) {
+        let result = result.map_err(|error| format!("{error:#}"));
+        let secret = &self.settings.preferences.api_secret;
+        let result = result
+            .map(|text| redact_log(&text, secret))
+            .map_err(|text| redact_log(&text, secret));
+        let entry = match &result {
+            Ok(text) => format!("INFO {text}\n"),
+            Err(text) => format!("ERROR {text}\n"),
+        };
+        let path = self.settings.data_dir.join("logs").join("boxtui.log");
+        if let Ok(mut log) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await
+        {
+            let _ = log.write_all(entry.as_bytes()).await;
+        }
+        self.send(Event::Notice(result)).await;
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct SubscriptionForm {
+    name: String,
+    url: String,
+    enabled: bool,
+    user_agent: Option<String>,
+    proxy: Option<String>,
+    refresh_minutes: Option<u64>,
+    include: Option<String>,
+    exclude: Option<String>,
+    prefix: String,
+}
+
+impl From<&Subscription> for SubscriptionForm {
+    fn from(item: &Subscription) -> Self {
+        Self {
+            name: item.name.clone(),
+            url: item.url.clone(),
+            enabled: item.enabled,
+            user_agent: item.user_agent.clone(),
+            proxy: item.proxy.clone(),
+            refresh_minutes: item.refresh_minutes,
+            include: item.include.clone(),
+            exclude: item.exclude.clone(),
+            prefix: item.prefix.clone(),
+        }
+    }
+}
+
+impl From<SubscriptionForm> for Subscription {
+    fn from(form: SubscriptionForm) -> Self {
+        Self {
+            name: form.name,
+            url: form.url,
+            enabled: form.enabled,
+            user_agent: form.user_agent,
+            proxy: form.proxy,
+            refresh_minutes: form.refresh_minutes,
+            include: form.include,
+            exclude: form.exclude,
+            prefix: form.prefix,
+            ..Default::default()
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn runtime_options(settings: &Settings) -> clash_api::Options {
+    clash_api::Options {
+        delay_url: settings.preferences.delay_url.clone(),
+        refresh: Duration::from_secs(settings.preferences.refresh_seconds),
+    }
+}
+
+pub(crate) fn redact_log(text: &str, secret: &str) -> String {
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"#,
+        )
+        .unwrap()
+    });
+    let scrubbed = SENSITIVE.replace_all(text, |captures: &regex::Captures<'_>| {
+        let url = &captures[0];
+        match url::Url::parse(url) {
+            Ok(parsed)
+                if matches!(parsed.scheme(), "http" | "https")
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none() =>
+            {
+                url.to_string()
+            }
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                format!(
+                    "{}://{}/…",
+                    url.scheme(),
+                    url.host_str().unwrap_or_default()
+                )
+            }
+            _ => "[redacted]".to_owned(),
+        }
+    });
+    if secret.is_empty() {
+        scrubbed.into_owned()
+    } else {
+        scrubbed.replace(secret, "[redacted]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forms_never_embed_cached_nodes() {
+        let original = Subscription {
+            name: "source".into(),
+            nodes: vec![serde_json::json!({"uuid":"credential"})],
+            ..Default::default()
+        };
+        let form = toml::to_string(&SubscriptionForm::from(&original)).unwrap();
+        assert!(!form.contains("credential"));
+        assert_eq!(
+            Subscription::from(toml::from_str::<SubscriptionForm>(&form).unwrap()).name,
+            "source"
+        );
+    }
+
+    #[test]
+    fn diagnostic_export_scrubs_urls_uuids_and_configured_secret() {
+        let source = "https://user:password@example.com/private?q=value 11111111-2222-3333-4444-555555555555 test-secret";
+        let redacted = redact_log(source, "test-secret");
+        for value in ["password", "private", "value", "11111111", "test-secret"] {
+            assert!(!redacted.contains(value));
+        }
+        assert!(redacted.contains("example.com"));
+    }
+}

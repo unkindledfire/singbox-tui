@@ -1,0 +1,774 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    text::Line,
+    widgets::{Clear, Gauge, Paragraph, Wrap},
+};
+
+use crate::{
+    clash_api::Rule,
+    core::NoticeLevel,
+    management::{Command, Event, Snapshot, SubscriptionSummary, Template},
+};
+
+use super::{
+    app::{Action, App, Hit, HitMap, Page, display_text},
+    runtime::{Cursor, bytes, selected},
+    view::{centered, panel},
+};
+
+#[derive(Default)]
+pub(super) struct Management {
+    pub snapshot: Snapshot,
+    pub busy: bool,
+    pub modal: Option<Modal>,
+    subscriptions: Cursor,
+    profiles: Cursor,
+    rules: Cursor,
+    settings: Cursor,
+    settings_horizontal: u16,
+    focus_profiles: bool,
+}
+
+pub(super) enum Modal {
+    Form {
+        title: String,
+        input: FormInput,
+        kind: FormKind,
+        masked: bool,
+    },
+    Preview {
+        text: String,
+        scroll: u16,
+        horizontal: u16,
+    },
+}
+
+pub(super) enum FormKind {
+    Subscription(Option<usize>),
+    Local,
+    Profile,
+}
+
+#[derive(Default)]
+pub(super) struct FormInput {
+    text: String,
+    cursor: usize,
+}
+
+impl FormInput {
+    const LIMIT: usize = 128 * 1024;
+
+    fn insert(&mut self, text: &str) {
+        let remaining = Self::LIMIT.saturating_sub(self.text.len());
+        let end = text.floor_char_boundary(remaining.min(text.len()));
+        self.text.insert_str(self.cursor, &text[..end]);
+        self.cursor += end;
+    }
+
+    fn previous(&self) -> usize {
+        self.text[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.cursor
+            + self.text[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8)
+    }
+
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |index| self.cursor + index)
+    }
+
+    fn vertical(&mut self, up: bool) {
+        let start = self.line_start();
+        let column = self.text[start..self.cursor].chars().count();
+        let range = if up && start > 0 {
+            let end = start - 1;
+            let start = self.text[..end].rfind('\n').map_or(0, |index| index + 1);
+            start..end
+        } else if !up && self.line_end() < self.text.len() {
+            let start = self.line_end() + 1;
+            let end = self.text[start..]
+                .find('\n')
+                .map_or(self.text.len(), |index| start + index);
+            start..end
+        } else {
+            return;
+        };
+        self.cursor = self.text[range.clone()]
+            .char_indices()
+            .nth(column)
+            .map_or(range.end, |(index, _)| range.start + index);
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Backspace => {
+                let previous = self.previous();
+                self.text.replace_range(previous..self.cursor, "");
+                self.cursor = previous;
+            }
+            KeyCode::Delete => self.text.replace_range(self.cursor..self.next(), ""),
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Up => self.vertical(true),
+            KeyCode::Down => self.vertical(false),
+            KeyCode::Enter => self.insert("\n"),
+            KeyCode::Char(ch)
+                if !ch.is_control() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.insert(ch.encode_utf8(&mut [0; 4]))
+            }
+            _ => (),
+        }
+    }
+}
+
+impl Management {
+    pub fn event(&mut self, event: Event) -> Option<(NoticeLevel, String)> {
+        match event {
+            Event::Snapshot(snapshot) => {
+                self.snapshot = snapshot;
+                self.subscriptions.clamp(self.snapshot.subscriptions.len());
+                self.profiles.clamp(self.snapshot.profiles.len());
+            }
+            Event::Notice(result) => {
+                return Some(match result {
+                    Ok(text) => (NoticeLevel::Info, text),
+                    Err(text) => (NoticeLevel::Error, text),
+                });
+            }
+            Event::Busy(busy) => self.busy = busy,
+            Event::Form { title, text, index } => {
+                self.modal = Some(Modal::Form {
+                    title,
+                    input: FormInput { text, cursor: 0 },
+                    kind: FormKind::Subscription(index),
+                    masked: true,
+                });
+            }
+            Event::Preview(text) => {
+                self.modal = Some(Modal::Preview {
+                    text,
+                    scroll: 0,
+                    horizontal: 0,
+                })
+            }
+            Event::EditFile(_) => (),
+        }
+        None
+    }
+
+    pub fn modal_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let modal = self.modal.as_mut()?;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc {
+            self.modal = None;
+            return Some(Action::Continue);
+        }
+        match modal {
+            Modal::Form { input, masked, .. } => match key.code {
+                KeyCode::Char('s') if control => {
+                    if let Some(Modal::Form { input, kind, .. }) = self.modal.take() {
+                        let text = input.text;
+                        let command = match kind {
+                            FormKind::Subscription(index) => {
+                                Command::SaveSubscription { index, text }
+                            }
+                            FormKind::Local => Command::ImportLocal(text),
+                            FormKind::Profile => Command::CreateProfile(text.trim().to_owned()),
+                        };
+                        return Some(Action::Manage(command));
+                    }
+                }
+                KeyCode::Char('o') if control => *masked = !*masked,
+                KeyCode::Char('u') if control => *input = FormInput::default(),
+                _ => input.key(key),
+            },
+            Modal::Preview {
+                text,
+                scroll,
+                horizontal,
+            } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Char('g') | KeyCode::Home => *scroll = 0,
+                KeyCode::Char('G') | KeyCode::End => {
+                    *scroll = text
+                        .lines()
+                        .count()
+                        .saturating_sub(1)
+                        .min(usize::from(u16::MAX)) as u16
+                }
+                KeyCode::Left | KeyCode::Char('h') => *horizontal = horizontal.saturating_sub(8),
+                KeyCode::Right | KeyCode::Char('l') => *horizontal = horizontal.saturating_add(8),
+                _ => (),
+            },
+        }
+        Some(Action::Continue)
+    }
+
+    pub fn paste(&mut self, pasted: &str) {
+        if let Some(Modal::Form { input, .. }) = &mut self.modal {
+            let clean: String = pasted
+                .chars()
+                .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+                .collect();
+            input.insert(&clean);
+        }
+    }
+
+    pub fn key(
+        &mut self,
+        page: Page,
+        code: KeyCode,
+        confirm: &mut Option<(&'static str, Action)>,
+        rule_count: usize,
+    ) -> Action {
+        let command = match page {
+            Page::Profiles => {
+                let subscription = self.subscriptions.index;
+                let profile = self.profiles.index;
+                let has_sub = subscription < self.snapshot.subscriptions.len();
+                let has_profile = profile < self.snapshot.profiles.len();
+                match code {
+                    KeyCode::Left => {
+                        self.focus_profiles = false;
+                        return Action::Continue;
+                    }
+                    KeyCode::Right => {
+                        self.focus_profiles = true;
+                        return Action::Continue;
+                    }
+                    KeyCode::Char('a') if !self.focus_profiles => Command::AddSubscription,
+                    KeyCode::Char('a') => {
+                        self.modal = Some(Modal::Form {
+                            title: "New profile".into(),
+                            input: FormInput::default(),
+                            kind: FormKind::Profile,
+                            masked: false,
+                        });
+                        return Action::Continue;
+                    }
+                    KeyCode::Char('i') => {
+                        self.modal = Some(Modal::Form {
+                            title: "Import local node · URI or JSON".into(),
+                            input: FormInput::default(),
+                            kind: FormKind::Local,
+                            masked: true,
+                        });
+                        return Action::Continue;
+                    }
+                    KeyCode::Char('e') if !self.focus_profiles && has_sub => {
+                        Command::EditSubscription(subscription)
+                    }
+                    KeyCode::Char('e') if self.focus_profiles && has_profile => {
+                        Command::EditProfile(profile)
+                    }
+                    KeyCode::Char('o') if self.focus_profiles && has_profile => {
+                        Command::EditRaw(profile)
+                    }
+                    KeyCode::Char('r') if !self.focus_profiles && has_sub => {
+                        Command::RefreshSubscription(subscription)
+                    }
+                    KeyCode::Char(' ') if !self.focus_profiles && has_sub => {
+                        Command::ToggleSubscription(subscription)
+                    }
+                    KeyCode::Enter if self.focus_profiles && has_profile => {
+                        Command::ActivateProfile(profile)
+                    }
+                    KeyCode::Char('p') => Command::Preview,
+                    KeyCode::Char('B') => {
+                        *confirm = Some((
+                            "Roll back to the last working configuration?",
+                            Action::Manage(Command::Rollback),
+                        ));
+                        return Action::Continue;
+                    }
+                    KeyCode::Char('x') if !self.focus_profiles && has_sub => {
+                        *confirm = Some((
+                            "Delete this subscription and its cached nodes?",
+                            Action::Manage(Command::RemoveSubscription(subscription)),
+                        ));
+                        return Action::Continue;
+                    }
+                    KeyCode::Char('x') if self.focus_profiles && has_profile => {
+                        *confirm = Some((
+                            "Delete this profile?",
+                            Action::Manage(Command::RemoveProfile(profile)),
+                        ));
+                        return Action::Continue;
+                    }
+                    code => {
+                        if self.focus_profiles {
+                            self.profiles.key(code, self.snapshot.profiles.len());
+                        } else {
+                            self.subscriptions
+                                .key(code, self.snapshot.subscriptions.len());
+                        }
+                        return Action::Continue;
+                    }
+                }
+            }
+            Page::Rules => match code {
+                KeyCode::Char('a') => Command::EditTemplate(Template::Routing),
+                KeyCode::Char('d') => Command::EditTemplate(Template::Dns),
+                KeyCode::Char('n') => Command::EditTemplate(Template::Inbounds),
+                KeyCode::Char('R') => return Action::Runtime(crate::clash_api::Command::Refresh),
+                code => {
+                    self.rules.key(code, rule_count);
+                    return Action::Continue;
+                }
+            },
+            Page::Settings => match code {
+                KeyCode::Char('e') => Command::EditSettings,
+                KeyCode::Char('u') => Command::CheckUpdate,
+                KeyCode::Char('U') => {
+                    *confirm = Some((
+                        "Install the official sing-box release?",
+                        Action::Manage(Command::InstallUpdate),
+                    ));
+                    return Action::Continue;
+                }
+                KeyCode::Left => {
+                    self.settings_horizontal = self.settings_horizontal.saturating_sub(8);
+                    return Action::Continue;
+                }
+                KeyCode::Right => {
+                    self.settings_horizontal = self.settings_horizontal.saturating_add(8);
+                    return Action::Continue;
+                }
+                code => {
+                    self.settings
+                        .key(code, settings_lines(&self.snapshot).len());
+                    return Action::Continue;
+                }
+            },
+            Page::Dashboard => match code {
+                KeyCode::Char('L') => {
+                    *confirm = Some((
+                        "Change LAN access for the mixed listener?",
+                        Action::Manage(Command::ToggleLan),
+                    ));
+                    return Action::Continue;
+                }
+                KeyCode::Char('T') => Command::ToggleTun,
+                KeyCode::Char('P') => Command::ToggleSystemProxy,
+                _ => return Action::Continue,
+            },
+            _ => return Action::Continue,
+        };
+        Action::Manage(command)
+    }
+
+    pub fn click(&mut self, hit: Hit) -> Action {
+        match hit {
+            Hit::Subscription(index) => {
+                self.focus_profiles = false;
+                self.subscriptions.index = index;
+            }
+            Hit::Profile(index) => {
+                self.focus_profiles = true;
+                self.profiles.index = index;
+            }
+            _ => (),
+        }
+        Action::Continue
+    }
+}
+
+pub(super) fn draw_profiles(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &mut Management,
+    hits: &mut HitMap,
+) {
+    let split = area.width >= 57;
+    let (subscriptions, profiles) = if split {
+        let [subscriptions, profiles] =
+            Layout::horizontal([Constraint::Percentage(60), Constraint::Min(0)]).areas(area);
+        (subscriptions, profiles)
+    } else if view.focus_profiles {
+        (Rect::default(), area)
+    } else {
+        (area, Rect::default())
+    };
+    if !subscriptions.is_empty() {
+        let pane = panel(
+            frame,
+            subscriptions,
+            if view.focus_profiles {
+                " Subscriptions "
+            } else {
+                " Subscriptions · focus "
+            },
+        );
+        let [list, quota] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(u16::from(pane.height >= 3)),
+        ])
+        .areas(pane);
+        let range = view
+            .subscriptions
+            .window(view.snapshot.subscriptions.len(), list.height);
+        let mut lines = Vec::new();
+        for (row, index) in range.enumerate() {
+            hits.row(list, row, Hit::Subscription(index));
+            let sub = &view.snapshot.subscriptions[index];
+            lines.push(Line::styled(
+                format!(
+                    "{} {}  {} nodes",
+                    if sub.enabled { "●" } else { "○" },
+                    display_text(&sub.name),
+                    sub.nodes,
+                ),
+                selected(index == view.subscriptions.index),
+            ));
+        }
+        if lines.is_empty() {
+            lines.push(Line::raw("No subscriptions · a Add"));
+        }
+        frame.render_widget(Paragraph::new(lines), list);
+        if let Some(sub) = view.snapshot.subscriptions.get(view.subscriptions.index) {
+            let summary = quota_label(sub);
+            if let Some(total) = sub.total.filter(|total| *total > 0) {
+                let ratio = (sub.used as f64 / total as f64).min(1.0);
+                frame.render_widget(
+                    Gauge::default()
+                        .ratio(ratio)
+                        .label(summary)
+                        .gauge_style(Style::default().fg(Color::Cyan)),
+                    quota,
+                );
+            } else {
+                frame.render_widget(Line::raw(summary), quota);
+            }
+        }
+    }
+    if !profiles.is_empty() {
+        let pane = panel(
+            frame,
+            profiles,
+            if view.focus_profiles {
+                " Profiles · focus "
+            } else {
+                " Profiles "
+            },
+        );
+        let range = view
+            .profiles
+            .window(view.snapshot.profiles.len(), pane.height);
+        let mut lines = Vec::new();
+        for (row, index) in range.enumerate() {
+            hits.row(pane, row, Hit::Profile(index));
+            let profile = &view.snapshot.profiles[index];
+            lines.push(Line::styled(
+                format!(
+                    "{} {}  {}",
+                    if profile.active { "●" } else { "○" },
+                    display_text(&profile.name),
+                    if profile.raw { "JSON" } else { "managed" },
+                ),
+                selected(index == view.profiles.index),
+            ));
+        }
+        if lines.is_empty() {
+            lines.push(Line::raw("No profiles · a Add"));
+        }
+        frame.render_widget(Paragraph::new(lines), pane);
+    }
+}
+
+fn quota_label(sub: &SubscriptionSummary) -> String {
+    let total = sub.total.map_or_else(|| "unknown".into(), bytes);
+    format!(
+        "{} / {} used  {}",
+        bytes(sub.used),
+        total,
+        expiry(sub.expire)
+    )
+}
+
+fn expiry(timestamp: Option<u64>) -> String {
+    timestamp
+        .and_then(|timestamp| i64::try_from(timestamp).ok())
+        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp(timestamp).ok())
+        .map_or_else(
+            || "No expiry reported".into(),
+            |date| format!("Expires {}", date.date()),
+        )
+}
+
+pub(super) fn draw_overview(frame: &mut Frame<'_>, area: Rect, snapshot: &Snapshot) {
+    let inner = panel(frame, area, " Subscription quotas ");
+    let lines: Vec<_> = snapshot
+        .subscriptions
+        .iter()
+        .filter(|sub| sub.enabled)
+        .take(usize::from(inner.height))
+        .map(|sub| {
+            let remaining = sub.total.map_or_else(
+                || "Allowance unknown".into(),
+                |total| format!("{} remaining", bytes(total.saturating_sub(sub.used))),
+            );
+            Line::raw(format!(
+                "{}  {}  {}",
+                display_text(&sub.name),
+                remaining,
+                expiry(sub.expire)
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(super) fn draw_rules(frame: &mut Frame<'_>, area: Rect, rules: &[Rule], view: &mut Management) {
+    let inner = panel(frame, area, " Active routing rules ");
+    let range = view.rules.window(rules.len(), inner.height);
+    let lines = range
+        .map(|index| {
+            let item = &rules[index];
+            Line::styled(
+                format!(
+                    "{}  {}  →  {}",
+                    display_text(&item.kind),
+                    display_text(&item.payload),
+                    display_text(&item.proxy)
+                ),
+                selected(index == view.rules.index),
+            )
+        })
+        .collect::<Vec<_>>();
+    if rules.is_empty() {
+        frame.render_widget(Line::raw("No rules reported by the running kernel"), inner);
+    } else {
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn settings_lines(data: &Snapshot) -> [String; 9] {
+    [
+        format!("Kernel  {}", display_text(&data.kernel)),
+        format!("Runtime control port  {}", data.api_port),
+        format!(
+            "API secret  {}",
+            if data.has_api_secret {
+                "configured"
+            } else {
+                "unset"
+            }
+        ),
+        format!("Mixed port  {}", data.mixed_port),
+        format!("Latency test URL  {}", display_text(&data.delay_url)),
+        format!("Refresh interval  {} s", data.refresh_seconds),
+        format!("Data directory  {}", display_text(&data.data_dir)),
+        format!("Local nodes  {}", data.local_nodes),
+        format!(
+            "Latest official release  {}",
+            data.release.as_deref().unwrap_or("unchecked")
+        ),
+    ]
+}
+
+pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, view: &mut Management) {
+    let lines = settings_lines(&view.snapshot);
+    let inner = panel(frame, area, " Settings ");
+    let range = view.settings.window(lines.len(), inner.height);
+    frame.render_widget(
+        Paragraph::new(
+            lines[range.clone()]
+                .iter()
+                .enumerate()
+                .map(|(offset, line)| {
+                    Line::styled(
+                        line.as_str(),
+                        selected(view.settings.index == range.start + offset),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .scroll((0, view.settings_horizontal)),
+        inner,
+    );
+}
+
+pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal) {
+    let popup = centered(area, 76, 23);
+    frame.render_widget(Clear, popup);
+    match modal {
+        Modal::Form {
+            title,
+            input,
+            masked,
+            ..
+        } => {
+            let pane = panel(frame, popup, display_text(title));
+            let [body, footer] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(pane);
+            let row = input.text[..input.line_start()]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
+            let start = row.saturating_sub(usize::from(body.height.saturating_sub(1)));
+            let lines = input
+                .text
+                .split('\n')
+                .enumerate()
+                .skip(start)
+                .take(usize::from(body.height))
+                .map(|(index, line)| {
+                    let style = selected(index == row);
+                    let contents = if *masked {
+                        masked_line(line)
+                    } else if index == row {
+                        let column = input.cursor - input.line_start();
+                        format!(
+                            "{}▏{}",
+                            display_text(&line[..column]),
+                            display_text(&line[column..])
+                        )
+                    } else {
+                        display_text(line)
+                    };
+                    Line::styled(contents, style)
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines), body);
+            frame.render_widget(
+                Line::raw("Ctrl+S Save  Ctrl+U Clear  Ctrl+O Reveal/hide  Esc Cancel"),
+                footer,
+            );
+        }
+        Modal::Preview {
+            text,
+            scroll,
+            horizontal,
+        } => {
+            let title = if text.starts_with("export ") || text.starts_with("unset ") {
+                " Shell proxy commands "
+            } else {
+                " Preview "
+            };
+            let pane = panel(frame, popup, title);
+            let [body, footer] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(pane);
+            let lines = text
+                .lines()
+                .skip(usize::from(*scroll))
+                .take(usize::from(body.height))
+                .map(|line| Line::raw(display_text(line)))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines).scroll((0, *horizontal)), body);
+            frame.render_widget(
+                Line::raw("j/k Scroll  ←/→ Scroll horizontally  Esc Close"),
+                footer,
+            );
+        }
+    }
+}
+
+fn masked_line(line: &str) -> String {
+    let Some((key, value)) = line.split_once('=') else {
+        return "•".repeat(line.chars().count().min(60));
+    };
+    let key = key.trim();
+    match key {
+        "name" | "enabled" | "refresh_minutes" | "prefix" => display_text(line),
+        "url" | "proxy" | "user_agent" | "include" | "exclude" => format!(
+            "{key} = {}",
+            "•".repeat(value.trim().chars().count().min(60))
+        ),
+        _ => "•".repeat(line.chars().count().min(60)),
+    }
+}
+
+pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let data = &app.management.snapshot;
+    let mode = app
+        .runtime
+        .mode
+        .as_ref()
+        .map_or_else(|| "unavailable".into(), ToString::to_string);
+    let state = |enabled| if enabled { "on" } else { "off" };
+    let proxy = if cfg!(windows) {
+        format!("System proxy  {}", state(data.system_proxy))
+    } else {
+        "Shell proxy commands".into()
+    };
+    let lines = [
+        format!("Mode  {mode}   Mixed port  {}", data.mixed_port),
+        format!(
+            "LAN  {}   TUN  {}   {proxy}",
+            state(data.lan),
+            state(data.tun),
+        ),
+        "m Mode  L LAN  T TUN  P System proxy".into(),
+    ];
+    let inner = panel(frame, area, " Network ");
+    frame.render_widget(
+        Paragraph::new(lines.map(Line::raw).to_vec()).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+
+    #[test]
+    fn form_cursor_edits_utf8_in_place() {
+        let mut input = FormInput::default();
+        input.insert("甲乙\n丙丁");
+        input.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        input.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        input.insert("文");
+        assert_eq!(input.text, "甲文\n丙丁");
+        input.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        input.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(input.text, "文\n丙丁");
+    }
+
+    #[test]
+    fn subscription_fields_redact_url_and_proxy() {
+        assert_eq!(masked_line(r#"name = "office""#), r#"name = "office""#);
+        assert!(!masked_line(r#"url = "https://example.test/token""#).contains("token"));
+        assert!(masked_line(r#"proxy = "http://user:password@host""#).starts_with("proxy = •"));
+    }
+
+    #[test]
+    fn short_settings_page_can_show_last_setting() {
+        let mut view = Management::default();
+        view.snapshot.release = Some("v1.0.0".into());
+        view.key(Page::Settings, KeyCode::End, &mut None, 0);
+        let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_settings(frame, area, &mut view);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = (1..39).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert!(line.contains("Latest official release  v1.0.0"));
+    }
+}
