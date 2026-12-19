@@ -2,9 +2,9 @@ name: Installers
 
 on:
   push:
-    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+    paths: [install.sh, .github/workflows/installers.yml]
   pull_request:
-    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+    paths: [install.sh, .github/workflows/installers.yml]
   workflow_dispatch:
 
 permissions:
@@ -18,13 +18,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Test Linux installer
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           sh -n install.sh
@@ -53,32 +52,3 @@ jobs:
           for startup in .profile .bash_profile .bashrc; do
             test "$(grep -cF "# boxtui PATH" "$HOME/$startup")" -eq 1
           done
-      - name: Test PowerShell installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $destination = Join-Path $env:RUNNER_TEMP 'boxtui test'
-          & ./install.ps1 -InstallDir $destination
-          $installed = Join-Path $destination 'boxtui.exe'
-          if ((Get-Command boxtui).Source -ne $installed) {
-            throw 'The installed command is missing from the current PATH.'
-          }
-          $version = (boxtui --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^boxtui ([0-9]+\.[0-9]+\.[0-9]+)$') {
-            throw 'Could not determine the installed version.'
-          }
-          $tag = 'v' + $Matches[1]
-          powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ./install.ps1 -Version $tag -InstallDir $destination
-          if ($LASTEXITCODE -ne 0 -or (boxtui --version).Trim() -cne $version) {
-            throw 'Windows PowerShell installer failed to replace the executable.'
-          }
-          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          foreach ($path in @($env:Path, $userPath)) {
-            $entries = @($path -split ';' | Where-Object { $_ -eq $destination })
-            if ($entries.Count -ne 1) { throw 'Expected exactly one boxtui PATH entry.' }
-          }
-          $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-          $env:Path = "$machinePath;$userPath"
-          if ((boxtui --version).Trim() -cne $version) {
-            throw 'The persisted PATH does not resolve boxtui.'
-          }

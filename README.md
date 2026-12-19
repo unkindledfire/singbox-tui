@@ -1,6 +1,6 @@
 # boxtui
 
-boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核启停、运行时控制、订阅和托管配置。面向 Linux、WSL2 和 Windows Terminal。
+boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核启停、运行时控制、订阅和托管配置。当前提供 Linux 和 WSL2 安装包。
 
 ## 安装与启动
 
@@ -15,26 +15,6 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
 ```
 
 安装后直接运行 `boxtui`。命令会为当前终端加载 PATH，安装器也会更新 Bash、Zsh 或登录 shell 的启动配置。可用 `--version v1.0.0` 固定版本，或用 `--install-dir PATH` 指定目录。
-
-**Windows PowerShell**
-
-```powershell
-& {
-    $installer = Join-Path $env:TEMP "boxtui-install-$([guid]::NewGuid()).ps1"
-    try {
-        Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.ps1' -OutFile $installer -ErrorAction Stop
-        Unblock-File -LiteralPath $installer -ErrorAction Stop
-        powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $installer
-        if ($LASTEXITCODE -ne 0) { throw 'boxtui installation failed.' }
-        $bin = Join-Path $env:LOCALAPPDATA 'Programs\boxtui'
-        $env:Path = (@($bin) + @($env:Path -split ';' | Where-Object { $_ -ne $bin })) -join ';'
-    } finally {
-        Remove-Item -LiteralPath $installer -ErrorAction SilentlyContinue
-    }
-}
-```
-
-安装后直接运行 `boxtui`。安装器会更新用户 PATH。可用 `-Version v1.0.0` 固定版本，或用 `-InstallDir PATH` 指定目录。
 
 在仪表盘按 `u` 查看 sing-box 的最新稳定版，按 `U` 或点击 **Download / update** 下载或更新官方内核。确认后会自动校验发行包和配置，然后启动新版。若新版启动失败，boxtui 会尝试恢复原先运行的内核。
 
@@ -52,7 +32,7 @@ cargo run --locked -- --data-dir ./boxtui-data --config ./config.json --sing-box
 
 ## 配置和订阅
 
-Linux 使用 XDG 配置和数据目录，Windows 使用 `%APPDATA%\boxtui`。使用 `--data-dir` 可以把所有数据放在指定目录。
+默认使用 XDG 配置和数据目录。使用 `--data-dir` 可以把所有数据放在指定目录。
 
 - `settings.toml` 管理内核路径和 `[preferences]` 下的 Mixed 端口、控制接口端口与密钥、测速 URL、刷新频率、更新代理和 TUN 参数。
 - `subscriptions.json` 保存订阅及缓存。配置页支持添加 HTTP(S) 订阅、粘贴节点和设置包含/排除正则、前缀及刷新间隔。

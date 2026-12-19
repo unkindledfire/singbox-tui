@@ -33,26 +33,15 @@ jobs:
           - runner: ubuntu-24.04
             platform: linux-x86_64
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
             target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-          - runner: windows-2025
-            platform: windows-x86_64
-            target: x86_64-pc-windows-msvc
-            archive: zip
-          - runner: windows-11-arm
-            platform: windows-aarch64
-            target: aarch64-pc-windows-msvc
-            archive: zip
     defaults:
       run:
         shell: bash
     env:
       RUST_TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
-      ARCHIVE: ${{ matrix.archive }}
       CARGO_TERM_COLOR: always
     steps:
       - name: Verify release tag format
@@ -61,6 +50,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Checkout release documentation
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-docs
+          sparse-checkout: README.md
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Prepare Rust
         run: |
@@ -80,25 +78,19 @@ jobs:
           cargo +stable build --release --locked --target "$RUST_TARGET"
           name="boxtui-$RELEASE_TAG-$PLATFORM"
           mkdir -p "dist/$name"
-          binary=boxtui
-          if [[ "$ARCHIVE" = zip ]]; then
-            binary=boxtui.exe
+          binary="target/$RUST_TARGET/release/boxtui"
+          "$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
+          readme=README.md
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+            readme=release-docs/README.md
           fi
-          "target/$RUST_TARGET/release/$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
-          cp "target/$RUST_TARGET/release/$binary" README.md LICENSE "dist/$name/"
-          if [[ "$ARCHIVE" = tar.gz ]]; then
-            tar -C dist -czf "dist/$name.tar.gz" "$name"
-          fi
-      - name: Create Windows archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $name = "boxtui-$env:RELEASE_TAG-$env:PLATFORM"
-          Compress-Archive -LiteralPath "dist/$name" -DestinationPath "dist/$name.zip"
+          cp "$binary" LICENSE "dist/$name/"
+          cp "$readme" "dist/$name/README.md"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}
-          path: dist/boxtui-${{ env.RELEASE_TAG }}-${{ matrix.platform }}.${{ matrix.archive }}
+          path: dist/boxtui-${{ env.RELEASE_TAG }}-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -116,21 +108,20 @@ jobs:
       - name: Generate SHA-256 checksums
         working-directory: dist
         run: |
-          for package in linux-x86_64.tar.gz linux-aarch64.tar.gz windows-x86_64.zip windows-aarch64.zip; do
+          for package in linux-x86_64.tar.gz linux-aarch64.tar.gz; do
             test -s "boxtui-$RELEASE_TAG-$package" || exit 1
           done
-          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          sha256sum -- *.tar.gz > SHA256SUMS
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          下载并解压适合系统和架构的压缩包，运行其中的 `boxtui` 或 `boxtui.exe`。
+          Linux 与 WSL2 用户可运行项目 README 中的一键安装命令，或下载适合架构的压缩包，解压后运行 `boxtui`。
 
-          - Linux 与 WSL2 使用 Linux 产物。Windows Terminal 使用 Windows 产物。
           - 在仪表盘按 `u` 检查 sing-box 最新版，按 `U` 下载或更新。确认安装后会启动新版内核。
           - 使用 `SHA256SUMS` 校验下载文件。压缩包内含使用说明和许可证。
           NOTES
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "boxtui $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" \
-            dist/*.tar.gz dist/*.zip dist/SHA256SUMS
+            dist/*.tar.gz dist/SHA256SUMS

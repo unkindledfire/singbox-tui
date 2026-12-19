@@ -33,7 +33,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-[ "$(uname -s)" = Linux ] || fail "use install.ps1 on Windows"
+[ "$(uname -s)" = Linux ] || fail "this installer supports Linux and WSL only"
 case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     aarch64|arm64) arch=aarch64 ;;
