@@ -4,13 +4,22 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -46,8 +55,12 @@ jobs:
       ARCHIVE: ${{ matrix.archive }}
       CARGO_TERM_COLOR: always
     steps:
+      - name: Verify release tag format
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Prepare Rust
         run: |
@@ -56,7 +69,7 @@ jobs:
       - name: Verify package version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          test "v$version" = "$GITHUB_REF_NAME"
+          test "v$version" = "$RELEASE_TAG"
       - name: Lint and test
         run: |
           cargo +stable fmt --check
@@ -65,13 +78,13 @@ jobs:
       - name: Build and package
         run: |
           cargo +stable build --release --locked --target "$RUST_TARGET"
-          name="boxtui-$GITHUB_REF_NAME-$PLATFORM"
+          name="boxtui-$RELEASE_TAG-$PLATFORM"
           mkdir -p "dist/$name"
           binary=boxtui
           if [[ "$ARCHIVE" = zip ]]; then
             binary=boxtui.exe
           fi
-          "target/$RUST_TARGET/release/$binary" --version | grep -Fx "boxtui ${GITHUB_REF_NAME#v}"
+          "target/$RUST_TARGET/release/$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
           cp "target/$RUST_TARGET/release/$binary" README.md LICENSE "dist/$name/"
           if [[ "$ARCHIVE" = tar.gz ]]; then
             tar -C dist -czf "dist/$name.tar.gz" "$name"
@@ -80,12 +93,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "boxtui-$env:GITHUB_REF_NAME-$env:PLATFORM"
+          $name = "boxtui-$env:RELEASE_TAG-$env:PLATFORM"
           Compress-Archive -LiteralPath "dist/$name" -DestinationPath "dist/$name.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}
-          path: dist/boxtui-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive }}
+          path: dist/boxtui-${{ env.RELEASE_TAG }}-${{ matrix.platform }}.${{ matrix.archive }}
           if-no-files-found: error
 
   publish:
@@ -104,7 +117,7 @@ jobs:
         working-directory: dist
         run: |
           for package in linux-x86_64.tar.gz linux-aarch64.tar.gz windows-x86_64.zip windows-aarch64.zip; do
-            test -s "boxtui-$GITHUB_REF_NAME-$package" || exit 1
+            test -s "boxtui-$RELEASE_TAG-$package" || exit 1
           done
           sha256sum -- *.tar.gz *.zip > SHA256SUMS
       - name: Publish release
@@ -118,6 +131,6 @@ jobs:
           - 内核需另外安装，也可在设置中按 `u` 检查更新、按 `U` 下载。
           - 使用 `SHA256SUMS` 校验下载文件。压缩包内含使用说明和许可证。
           NOTES
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "boxtui $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" \
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "boxtui $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" \
             dist/*.tar.gz dist/*.zip dist/SHA256SUMS
