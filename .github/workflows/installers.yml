@@ -2,9 +2,9 @@ name: Installers
 
 on:
   push:
-    paths: [README.md, install.sh, tests/installer-mirror.sh, .github/workflows/installers.yml]
+    paths: [README.md, bootstrap.sh, install.sh, tests/installer-mirror.sh, .github/workflows/installers.yml]
   pull_request:
-    paths: [README.md, install.sh, tests/installer-mirror.sh, .github/workflows/installers.yml]
+    paths: [README.md, bootstrap.sh, install.sh, tests/installer-mirror.sh, .github/workflows/installers.yml]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +25,15 @@ jobs:
           persist-credentials: false
       - name: Test mirror and checksum behavior
         run: sh tests/installer-mirror.sh
+      - name: Test the sourced installer
+        shell: bash
+        run: |
+          bash -n bootstrap.sh
+          export HOME="$RUNNER_TEMP/bootstrap-home" SHELL="$(command -v bash)"
+          mkdir -p "$HOME"
+          . ./bootstrap.sh
+          test "$(command -v boxtui)" = "$HOME/.local/bin/boxtui"
+          boxtui --version
       - name: Test Linux installer
         shell: bash
         run: |

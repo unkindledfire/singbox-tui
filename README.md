@@ -6,17 +6,13 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
 
 一键安装会识别 x86-64 或 ARM64，从 [GitHub Releases](https://github.com/unkindledfire/singbox-tui/releases/latest) 下载对应产物并校验 SHA-256。安装到当前用户目录，无需管理员权限。
 
-**Linux／WSL**
+**Linux／WSL（Bash 或 Zsh）**
 
-```sh
-(u=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.0.3/install.sh
- f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT
- get() { curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 -o "$f" "$1" &&
-   printf '%s  %s\n' d952e4868508cf8f0b75d383c7d0f5b183bca021b6b8806447b63076ae5d3be2 "$f" | sha256sum -c -; }
- (get "https://v4.gh-proxy.org/$u" || get "$u") && sh "$f" --mirror) && . "$HOME/.config/boxtui/path.sh"
+```bash
+. <(curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 30 https://v4.gh-proxy.org/https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/bootstrap.sh)
 ```
 
-安装后直接运行 `boxtui`。脚本和发行包优先走 [v4.gh-proxy.org](https://v4.gh-proxy.org/)，下载或校验失败时回退到 GitHub。
+安装后直接运行 `boxtui`。安装器和发行包校验失败或下载失败时，会回退到 GitHub。
 
 在仪表盘按 `u` 查看 sing-box 的最新稳定版，按 `U` 或点击 **Download / update** 下载或更新官方内核。确认后会自动校验发行包和配置，然后启动新版。若新版启动失败，boxtui 会尝试恢复原先运行的内核。
 
