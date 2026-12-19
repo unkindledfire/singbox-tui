@@ -183,6 +183,42 @@ impl Store {
         Ok(())
     }
 
+    pub fn insert_imported(&mut self, mut source: Subscription) -> Result<()> {
+        let outbounds = source.outbounds()?;
+        let tags: Vec<&str> = outbounds
+            .iter()
+            .filter_map(|node| node["tag"].as_str())
+            .collect();
+        let mut occupied =
+            HashSet::from(["direct".to_owned(), "proxy".to_owned(), "auto".to_owned()]);
+        occupied.extend(
+            self.local_nodes
+                .iter()
+                .filter_map(|node| node["tag"].as_str().map(str::to_owned)),
+        );
+        occupied.extend(
+            self.subscriptions
+                .iter()
+                .filter(|existing| existing.enabled)
+                .filter_map(|existing| existing.outbounds().ok())
+                .flatten()
+                .filter_map(|node| node["tag"].as_str().map(str::to_owned)),
+        );
+        if tags.iter().any(|tag| occupied.contains(*tag)) {
+            source.prefix = (1..)
+                .map(|suffix| match suffix {
+                    1 => format!("{}: ", source.name),
+                    _ => format!("{} ({suffix}): ", source.name),
+                })
+                .find(|prefix| {
+                    tags.iter()
+                        .all(|tag| !occupied.contains(&format!("{prefix}{tag}")))
+                })
+                .context("could not assign imported outbound tags")?;
+        }
+        self.upsert(None, source)
+    }
+
     pub fn import_local(&mut self, input: &str) -> Result<usize> {
         let nodes = format::parse(input)?;
         let count = nodes.len();

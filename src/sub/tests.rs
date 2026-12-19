@@ -247,6 +247,45 @@ fn persists_edits_import_and_removal_with_refresh_schedule() -> Result<()> {
 }
 
 #[test]
+fn imported_outbounds_avoid_occupied_tags_and_rewrite_references() -> Result<()> {
+    let existing = Subscription {
+        name: "Existing".into(),
+        url: "https://example.org/existing".into(),
+        prefix: "New: ".into(),
+        nodes: vec![json!({"type":"direct","tag":"shared"})],
+        ..Subscription::default()
+    };
+    let mut store = Store {
+        subscriptions: vec![existing],
+        local_nodes: vec![json!({"type":"direct","tag":"shared"})],
+    };
+    store.insert_imported(Subscription {
+        name: "New".into(),
+        url: "https://example.org/new".into(),
+        nodes: vec![
+            json!({"type":"direct","tag":"shared"}),
+            json!({"type":"direct","tag":"direct"}),
+            json!({"type":"selector","tag":"selection","outbounds":["shared","direct"],"default":"direct"}),
+            json!({"type":"socks","tag":"node","detour":"shared"}),
+        ],
+        ..Subscription::default()
+    })?;
+    assert_eq!(store.subscriptions[1].prefix, "New (2): ");
+    let nodes = store.active_outbounds(&[])?;
+    assert_eq!(nodes[0]["tag"], "shared");
+    assert_eq!(nodes[1]["tag"], "New: shared");
+    assert_eq!(nodes[2]["tag"], "New (2): shared");
+    assert_eq!(nodes[3]["tag"], "New (2): direct");
+    assert_eq!(
+        nodes[4]["outbounds"],
+        json!(["New (2): shared", "New (2): direct"])
+    );
+    assert_eq!(nodes[4]["default"], "New (2): direct");
+    assert_eq!(nodes[5]["detour"], "New (2): shared");
+    Ok(())
+}
+
+#[test]
 fn usage_header_handles_extensions_overflow_and_unlimited_values() {
     assert_eq!(
         Usage::parse("upload=11; download=29; total=100; expire=1700000000; extra=2"),

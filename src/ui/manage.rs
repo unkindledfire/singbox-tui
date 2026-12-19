@@ -1,9 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
+    buffer::CellWidth,
     layout::{Constraint, Layout, Rect},
     style::{Color, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Clear, Gauge, Paragraph, Wrap},
 };
 
@@ -33,6 +34,7 @@ pub(super) struct Management {
 }
 
 pub(super) enum Modal {
+    AddSubscription(SubscriptionInput),
     Form {
         title: String,
         input: FormInput,
@@ -53,6 +55,71 @@ pub(super) enum FormKind {
 }
 
 #[derive(Default)]
+pub(super) struct SubscriptionInput {
+    name: FormInput,
+    url: Option<FormInput>,
+    error: Option<&'static str>,
+}
+
+impl SubscriptionInput {
+    fn active(&mut self) -> &mut FormInput {
+        self.url.as_mut().unwrap_or(&mut self.name)
+    }
+
+    fn key(&mut self, key: KeyEvent, subscriptions: &[SubscriptionSummary]) -> Option<Command> {
+        if key.code != KeyCode::Enter {
+            self.error = None;
+            self.active().key(key);
+            return None;
+        }
+
+        let name = self.name.text.trim();
+        if let Some(url) = &self.url {
+            let url = url.text.trim();
+            if !(url.starts_with("http://") || url.starts_with("https://"))
+                || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                || !url::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
+            {
+                self.error = Some("Enter a valid URL starting with http:// or https://.");
+                return None;
+            }
+            return Some(Command::ImportSubscription {
+                name: name.to_owned(),
+                url: url.to_owned(),
+            });
+        }
+
+        self.error = if name.is_empty() {
+            Some("Subscription name is required.")
+        } else if subscriptions.iter().any(|sub| sub.name.trim() == name) {
+            Some("A subscription already uses this name.")
+        } else {
+            self.url = Some(FormInput::default());
+            None
+        };
+        None
+    }
+
+    fn paste(&mut self, pasted: &str) {
+        let text: String = pasted
+            .chars()
+            .filter_map(|ch| match ch {
+                '\r' | '\n' | '\t' => Some(' '),
+                ch if ch.is_control() => None,
+                ch => Some(ch),
+            })
+            .collect();
+        let input = self.active();
+        self.error = if text.len() > FormInput::LIMIT.saturating_sub(input.text.len()) {
+            Some("Pasted text exceeds the input limit.")
+        } else {
+            input.insert(&text);
+            None
+        };
+    }
+}
+
+#[derive(Default)]
 pub(super) struct FormInput {
     text: String,
     cursor: usize,
@@ -66,6 +133,38 @@ impl FormInput {
         let end = text.floor_char_boundary(remaining.min(text.len()));
         self.text.insert_str(self.cursor, &text[..end]);
         self.cursor += end;
+    }
+
+    fn visible_line(&self, width: u16) -> Line<'_> {
+        let (before, after) = self.text.split_at(self.cursor);
+        let before_span = Span::raw(before);
+        let columns = || {
+            before_span
+                .styled_graphemes(Style::default())
+                .map(|grapheme| {
+                    (
+                        grapheme.symbol.len(),
+                        usize::from(grapheme.symbol.cell_width()),
+                    )
+                })
+        };
+        let visible_before = usize::from(width.saturating_sub(1));
+        let width_before: usize = columns().map(|(_, width)| width).sum();
+        let mut skip = width_before.saturating_sub(visible_before);
+        let mut start = 0;
+        for (bytes, width) in columns() {
+            if skip == 0 {
+                break;
+            }
+            start += bytes;
+            skip = skip.saturating_sub(width);
+        }
+        Line::from(vec![
+            Span::raw(&before[start..]),
+            Span::raw("▏"),
+            Span::raw(after),
+        ])
+        .style(selected(true))
     }
 
     fn previous(&self) -> usize {
@@ -143,6 +242,13 @@ impl FormInput {
 }
 
 impl Management {
+    pub fn input_modal_open(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(Modal::AddSubscription(_) | Modal::Form { .. })
+        )
+    }
+
     pub fn event(&mut self, event: Event) -> Option<(NoticeLevel, String)> {
         match event {
             Event::Snapshot(snapshot) => {
@@ -157,6 +263,8 @@ impl Management {
                 });
             }
             Event::Busy(busy) => self.busy = busy,
+            Event::Form { .. } | Event::Preview(_)
+                if matches!(self.modal, Some(Modal::AddSubscription(_))) => {}
             Event::Form { title, text, index } => {
                 self.modal = Some(Modal::Form {
                     title,
@@ -181,10 +289,22 @@ impl Management {
         let modal = self.modal.as_mut()?;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc {
-            self.modal = None;
+            if let Modal::AddSubscription(input) = modal
+                && input.url.take().is_some()
+            {
+                input.error = None;
+            } else {
+                self.modal = None;
+            }
             return Some(Action::Continue);
         }
         match modal {
+            Modal::AddSubscription(input) => {
+                if let Some(command) = input.key(key, &self.snapshot.subscriptions) {
+                    self.modal = None;
+                    return Some(Action::Manage(command));
+                }
+            }
             Modal::Form { input, masked, .. } => match key.code {
                 KeyCode::Char('s') if control => {
                     if let Some(Modal::Form { input, kind, .. }) = self.modal.take() {
@@ -227,12 +347,16 @@ impl Management {
     }
 
     pub fn paste(&mut self, pasted: &str) {
-        if let Some(Modal::Form { input, .. }) = &mut self.modal {
-            let clean: String = pasted
-                .chars()
-                .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-                .collect();
-            input.insert(&clean);
+        match &mut self.modal {
+            Some(Modal::AddSubscription(input)) => input.paste(pasted),
+            Some(Modal::Form { input, .. }) => {
+                let clean: String = pasted
+                    .chars()
+                    .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+                    .collect();
+                input.insert(&clean);
+            }
+            _ => (),
         }
     }
 
@@ -258,8 +382,13 @@ impl Management {
                         self.focus_profiles = true;
                         return Action::Continue;
                     }
-                    KeyCode::Char('a') if !self.focus_profiles => Command::AddSubscription,
                     KeyCode::Char('a') => {
+                        self.focus_profiles = false;
+                        self.modal = Some(Modal::AddSubscription(SubscriptionInput::default()));
+                        return Action::Continue;
+                    }
+                    KeyCode::Char('A') => {
+                        self.focus_profiles = true;
                         self.modal = Some(Modal::Form {
                             title: "New profile".into(),
                             input: FormInput::default(),
@@ -484,7 +613,7 @@ pub(super) fn draw_profiles(
             ));
         }
         if lines.is_empty() {
-            lines.push(Line::raw("No profiles · a Add"));
+            lines.push(Line::raw("No profiles · A Add"));
         }
         frame.render_widget(Paragraph::new(lines), pane);
     }
@@ -612,9 +741,15 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, view: &mut Manage
 }
 
 pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal) {
-    let popup = centered(area, 76, 23);
+    let height = if matches!(modal, Modal::AddSubscription(_)) {
+        8
+    } else {
+        23
+    };
+    let popup = centered(area, 76, height);
     frame.render_widget(Clear, popup);
     match modal {
+        Modal::AddSubscription(input) => draw_subscription_input(frame, popup, input),
         Modal::Form {
             title,
             input,
@@ -686,6 +821,45 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal) {
     }
 }
 
+fn draw_subscription_input(frame: &mut Frame<'_>, area: Rect, input: &SubscriptionInput) {
+    let (title, field, name, footer) = match &input.url {
+        Some(url) => (
+            " Add subscription (2/2) · URL ",
+            url,
+            Some(format!("Name  {}", display_text(input.name.text.trim()))),
+            "Enter Import  Esc Back",
+        ),
+        None => (
+            " Add subscription (1/2) · Name ",
+            &input.name,
+            None,
+            "Enter Next  Esc Cancel",
+        ),
+    };
+    let pane = panel(frame, area, title);
+    let [label, field_area, error_area, footer_area] = Layout::vertical([
+        Constraint::Length(u16::from(
+            name.is_some() && pane.height >= if input.error.is_some() { 3 } else { 2 },
+        )),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(u16::from(pane.height >= 4)),
+    ])
+    .areas(pane);
+    if let Some(name) = name {
+        frame.render_widget(Line::raw(name), label);
+    }
+    frame.render_widget(field.visible_line(field_area.width), field_area);
+    if let Some(error) = input.error {
+        frame.render_widget(
+            Paragraph::new(Line::styled(error, Style::new().fg(Color::Red)))
+                .wrap(Wrap { trim: true }),
+            error_area,
+        );
+    }
+    frame.render_widget(Line::raw(footer), footer_area);
+}
+
 fn masked_line(line: &str) -> String {
     let Some((key, value)) = line.split_once('=') else {
         return "•".repeat(line.chars().count().min(60));
@@ -747,6 +921,93 @@ mod tests {
         input.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         input.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(input.text, "文\n丙丁");
+    }
+
+    #[test]
+    fn subscription_input_opens_from_either_profiles_page_list() {
+        let mut view = Management::default();
+        view.key(Page::Profiles, KeyCode::Right, &mut None, 0);
+        assert!(view.focus_profiles);
+
+        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        assert!(matches!(view.modal, Some(Modal::AddSubscription(_))));
+        assert!(!view.focus_profiles);
+
+        view.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        view.key(Page::Profiles, KeyCode::Char('A'), &mut None, 0);
+        assert!(matches!(
+            view.modal,
+            Some(Modal::Form {
+                kind: FormKind::Profile,
+                ..
+            })
+        ));
+        assert!(view.focus_profiles);
+    }
+
+    #[test]
+    fn pending_management_events_do_not_replace_subscription_input() {
+        let mut view = Management::default();
+        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.paste("Team");
+        view.event(Event::Preview("Earlier preview".into()));
+        view.event(Event::Form {
+            title: "Earlier form".into(),
+            text: String::new(),
+            index: Some(0),
+        });
+
+        let Some(Modal::AddSubscription(input)) = view.modal else {
+            panic!("Expected the subscription name input to stay open");
+        };
+        assert_eq!(input.name.text, "Team");
+    }
+
+    #[test]
+    fn subscription_input_scrolls_to_the_cursor_without_overwriting_borders() {
+        let mut terminal = Terminal::new(TestBackend::new(32, 8)).unwrap();
+        let mut view = Management::default();
+        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.paste("  Team  ");
+        view.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        view.paste(&format!("https://example.test/{}last", "x".repeat(70_000)));
+
+        let render = |terminal: &mut Terminal<TestBackend>, view: &Management| {
+            terminal
+                .draw(|frame| draw_modal(frame, frame.area(), view.modal.as_ref().unwrap()))
+                .unwrap();
+        };
+        let buffer_line = |terminal: &Terminal<TestBackend>, row| {
+            (0..32)
+                .map(|col| terminal.backend().buffer()[(col, row)].symbol())
+                .collect::<String>()
+        };
+
+        render(&mut terminal, &view);
+        assert!(buffer_line(&terminal, 0).contains("Add subscription (2/2)"));
+        assert!(buffer_line(&terminal, 1).contains("Name  Team"));
+        assert!(buffer_line(&terminal, 2).ends_with("last▏│"));
+
+        view.modal_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        render(&mut terminal, &view);
+        assert!(buffer_line(&terminal, 2).starts_with("│▏https://example.test/"));
+        assert!(buffer_line(&terminal, 2).ends_with('│'));
+    }
+
+    #[test]
+    fn subscription_input_renders_validation_errors_in_red() {
+        let mut terminal = Terminal::new(TestBackend::new(42, 8)).unwrap();
+        let mut view = Management::default();
+        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal
+            .draw(|frame| draw_modal(frame, frame.area(), view.modal.as_ref().unwrap()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let message = (1..41).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert!(message.starts_with("Subscription name is required."));
+        assert_eq!(buffer[(1, 2)].fg, Color::Red);
     }
 
     #[test]

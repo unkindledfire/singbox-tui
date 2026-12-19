@@ -30,7 +30,7 @@ use crate::{
 pub use crate::config::profiles::Template;
 
 pub enum Command {
-    AddSubscription,
+    ImportSubscription { name: String, url: String },
     EditSubscription(usize),
     SaveSubscription { index: Option<usize>, text: String },
     RemoveSubscription(usize),
@@ -119,7 +119,7 @@ struct Manager {
     runtime: mpsc::Sender<clash_api::Command>,
     events: mpsc::Sender<Event>,
     editor: Option<Editing>,
-    refreshes: JoinSet<Refresh>,
+    fetches: JoinSet<SubscriptionFetch>,
     refresh_times: HashMap<String, Instant>,
 }
 
@@ -129,9 +129,14 @@ enum Editing {
     Config,
 }
 
-struct Refresh {
-    source: Source,
+struct SubscriptionFetch {
+    kind: FetchKind,
     result: Result<Subscription>,
+}
+
+enum FetchKind {
+    Import(String),
+    Refresh(Source),
 }
 
 #[derive(PartialEq, Eq)]
@@ -204,7 +209,7 @@ pub async fn run(
         runtime,
         events,
         editor: None,
-        refreshes: JoinSet::new(),
+        fetches: JoinSet::new(),
         refresh_times: HashMap::new(),
     };
     if let Some(name) = selected {
@@ -241,19 +246,21 @@ pub async fn run(
                     Ok(None) => {}
                 }
                 manager.snapshot().await;
-                manager.send(Event::Busy(!manager.refreshes.is_empty())).await;
+                manager.send(Event::Busy(!manager.fetches.is_empty())).await;
             }
-            completion = manager.refreshes.join_next(), if !manager.refreshes.is_empty() => {
-                if let Some(Ok(refresh)) = completion {
-                    let result = manager.complete_refresh(refresh);
+            completion = manager.fetches.join_next(), if !manager.fetches.is_empty() => {
+                if let Some(completion) = completion {
+                    let result = completion
+                        .context("Subscription fetch task failed")
+                        .and_then(|fetch| manager.complete_fetch(fetch));
+                    manager.snapshot().await;
+                    manager.send(Event::Busy(!manager.fetches.is_empty())).await;
                     manager.notice(result).await;
                 }
-                manager.snapshot().await;
-                manager.send(Event::Busy(!manager.refreshes.is_empty())).await;
             }
             _ = tick.tick() => {
                 for index in manager.store.due(unix_now()) {
-                    if manager.refreshes.len() >= 4 {
+                    if manager.fetches.len() >= 4 {
                         break;
                     }
                     let name = &manager.subscription(index)?.name;
@@ -261,7 +268,7 @@ pub async fn run(
                         manager.refresh(index)?;
                     }
                 }
-                if !manager.refreshes.is_empty() {
+                if !manager.fetches.is_empty() {
                     manager.send(Event::Busy(true)).await;
                 }
             }
@@ -273,9 +280,8 @@ pub async fn run(
 impl Manager {
     async fn dispatch(&mut self, request: Command) -> Result<Option<String>> {
         let message = match request {
-            Command::AddSubscription => {
-                self.form(None, SubscriptionForm::from(&Subscription::default()))
-                    .await?;
+            Command::ImportSubscription { name, url } => {
+                self.import_subscription(name, url)?;
                 return Ok(None);
             }
             Command::EditSubscription(index) => {
@@ -535,39 +541,85 @@ impl Manager {
         Ok(())
     }
 
+    fn import_subscription(&mut self, name: String, url: String) -> Result<()> {
+        let mut store = Store::default();
+        store.upsert(
+            None,
+            Subscription {
+                name,
+                url,
+                ..Subscription::default()
+            },
+        )?;
+        let name = store.subscriptions[0].name.clone();
+        ensure!(
+            !self
+                .store
+                .subscriptions
+                .iter()
+                .any(|item| item.name == name),
+            "Subscription name is already in use"
+        );
+        self.fetch(store, FetchKind::Import(name))
+    }
+
     fn refresh(&mut self, index: usize) -> Result<()> {
         let subscription = self.subscription(index)?.clone();
         ensure!(
             subscription.enabled,
             "Enable this subscription before refreshing"
         );
-        ensure!(self.refreshes.len() < 4, "Subscription refreshes are busy");
         let source = Source::from(&subscription);
-        let mut store = Store {
+        let name = subscription.name.clone();
+        let store = Store {
             subscriptions: vec![subscription],
             ..Store::default()
         };
-        self.refresh_times
-            .insert(source.name.clone(), Instant::now());
-        self.refreshes.spawn(async move {
+        self.fetch(store, FetchKind::Refresh(source))?;
+        self.refresh_times.insert(name, Instant::now());
+        Ok(())
+    }
+
+    fn fetch(&mut self, mut store: Store, kind: FetchKind) -> Result<()> {
+        ensure!(self.fetches.len() < 4, "Subscription fetches are busy");
+        self.fetches.spawn(async move {
             let result = store.refresh(0).await.and_then(|()| {
                 store
                     .subscriptions
                     .pop()
-                    .context("Refreshed subscription is missing")
+                    .context("Fetched subscription is missing")
             });
-            Refresh { source, result }
+            SubscriptionFetch { kind, result }
         });
         Ok(())
     }
 
-    fn complete_refresh(&mut self, refresh: Refresh) -> Result<String> {
-        let subscription = refresh.result?;
+    fn complete_fetch(&mut self, fetch: SubscriptionFetch) -> Result<String> {
+        match fetch.kind {
+            FetchKind::Import(name) => fetch
+                .result
+                .and_then(|subscription| self.complete_import(subscription))
+                .with_context(|| format!("Could not import subscription {name}")),
+            FetchKind::Refresh(source) => self.complete_refresh(source, fetch.result?),
+        }
+    }
+
+    fn complete_import(&mut self, subscription: Subscription) -> Result<String> {
+        let name = &subscription.name;
+        let count = subscription.nodes.len();
+        let message = format!("Imported subscription {name} · {count} outbounds");
+        let mut updated = self.store.clone();
+        updated.insert_imported(subscription)?;
+        self.persist(updated)?;
+        Ok(message)
+    }
+
+    fn complete_refresh(&mut self, source: Source, subscription: Subscription) -> Result<String> {
         let mut updated = self.store.clone();
         if let Some(current) = updated
             .subscriptions
             .iter_mut()
-            .find(|item| item.enabled && refresh.source.matches(item))
+            .find(|item| item.enabled && source.matches(item))
             && current.updated_at <= subscription.updated_at
         {
             current.usage = subscription.usage;
@@ -937,6 +989,150 @@ pub(crate) fn redact_log(text: &str, secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn imports_subscriptions_without_blocking_and_preserves_store_on_failure() -> Result<()> {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        let directory = tempfile::tempdir()?;
+        let data_dir = directory.path().to_owned();
+        let (requests, _kernel) = mpsc::channel(1);
+        let (runtime, _api) = mpsc::channel(1);
+        let (commands, command_rx) = mpsc::channel(8);
+        let (events, mut event_rx) = mpsc::channel(32);
+        let settings = Settings {
+            sing_box: None,
+            config_path: data_dir.join("raw.json"),
+            runtime_dir: data_dir.join("runtime"),
+            data_dir: data_dir.clone(),
+            settings_path: data_dir.join("settings.toml"),
+            explicit_config: true,
+            preferences: Default::default(),
+        };
+        let preferences = settings.preferences.clone();
+        let library = Library::new(&data_dir);
+        library.init()?;
+        library.create("Fixture")?;
+        let store_path = data_dir.join("subscriptions.json");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (started, loading) = oneshot::channel();
+        let (respond, response) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut gate = Some((started, response));
+            for (status, body) in [
+                ("200 OK", r#"[{"type":"direct","tag":"imported-node"}]"#),
+                ("200 OK", "{}"),
+                ("503 Service Unavailable", ""),
+            ] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut bytes = [0; 1024];
+                    let count = socket.read(&mut bytes).await?;
+                    ensure!(count > 0, "Incomplete fixture HTTP request");
+                    request.extend_from_slice(&bytes[..count]);
+                }
+                if let Some((started, response)) = gate.take() {
+                    started.send(()).unwrap();
+                    response.await?;
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     Subscription-UserInfo: upload=2; download=3; total=9; expire=2000000000\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(reply.as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let manager = tokio::spawn(run(settings, command_rx, requests, runtime, events));
+        let import = |name: &str| Command::ImportSubscription {
+            name: name.to_owned(),
+            url: format!(" http://{address}/subscription?fixture-token=hidden "),
+        };
+        commands.send(import(" Fixture source ")).await?;
+        time::timeout(Duration::from_secs(5), loading).await??;
+        assert!(!store_path.exists());
+        commands
+            .send(Command::CreateProfile("While downloading".into()))
+            .await?;
+        assert_eq!(
+            next_notice(&mut event_rx).await,
+            Ok("Profile created".into())
+        );
+        respond.send(()).unwrap();
+
+        let mut imported = None;
+        loop {
+            match next_event(&mut event_rx).await {
+                Event::Snapshot(snapshot) if !snapshot.subscriptions.is_empty() => {
+                    imported = snapshot.subscriptions.into_iter().next();
+                }
+                Event::Notice(result) => {
+                    assert_eq!(
+                        result,
+                        Ok("Imported subscription Fixture source · 1 outbounds".into())
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let imported = imported.expect("subscription snapshot precedes the notice");
+        assert_eq!(imported.name, "Fixture source");
+        assert_eq!(imported.nodes, 1);
+        assert_eq!(imported.used, 5);
+        assert_eq!(imported.total, Some(9));
+        assert_eq!(imported.expire, Some(2_000_000_000));
+
+        let saved = std::fs::read(&store_path)?;
+        let store = Store::load(&store_path)?;
+        assert_eq!(
+            store.subscriptions[0].url,
+            format!("http://{address}/subscription?fixture-token=hidden")
+        );
+        assert!(store.subscriptions[0].updated_at.is_some());
+        let entry = library
+            .list()?
+            .into_iter()
+            .find(|entry| entry.name == "Fixture")
+            .unwrap();
+        let rendered = library.render(&entry, &preferences, &store)?;
+        let config: serde_json::Value = serde_json::from_slice(&rendered.bytes)?;
+        assert_eq!(config["outbounds"][0]["tag"], "imported-node");
+
+        for (name, reason) in [
+            ("Unparseable", "JSON config has no outbounds array"),
+            ("Unavailable", "503 Service Unavailable"),
+            ("Fixture source", "Subscription name is already in use"),
+        ] {
+            commands.send(import(name)).await?;
+            let error = next_notice(&mut event_rx).await.unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("fixture-token"));
+            assert_eq!(std::fs::read(&store_path)?, saved);
+        }
+        server.await??;
+        drop(commands);
+        manager.await??;
+        Ok(())
+    }
+
+    async fn next_event(events: &mut mpsc::Receiver<Event>) -> Event {
+        time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("manager event timed out")
+            .expect("manager events closed")
+    }
+
+    async fn next_notice(events: &mut mpsc::Receiver<Event>) -> Result<String, String> {
+        loop {
+            if let Event::Notice(result) = next_event(events).await {
+                return result;
+            }
+        }
+    }
 
     #[test]
     fn forms_never_embed_cached_nodes() {

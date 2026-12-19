@@ -313,7 +313,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ),
         Page::Connections => "s Sort  x/X Disconnect  Space Pause  / Search  ? Help".into(),
         Page::Profiles => {
-            "←/→ Focus  a Add  e Edit  x Delete  r Refresh  i Import  p Preview  ? Help".into()
+            "a Add subscription  A New profile  ←/→ Focus  e Edit  r Refresh  ? Help".into()
         }
         Page::Rules => "a Routing/rule sets  d DNS  n Inbounds  R Refresh  ? Help".into(),
         Page::Settings => "M Download mirror  e Edit settings  u Check  U Download  ? Help".into(),
@@ -362,7 +362,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, page: Page) {
             "← / →           Focus groups / nodes\nEnter           Pick node\ns               Cycle sort order\nt / T           Test node / whole group\n/               Search nodes\nR               Refresh runtime data"
         }
         Page::Profiles => {
-            "← / →           Focus subscriptions / profiles\na / e / x       Add / Edit / Delete\nr / Space       Refresh / Toggle subscription\nEnter           Activate profile\no               Edit native JSON\ni / p / B / v   Import node / Preview / Roll back / Check"
+            "← / →           Focus subscriptions / profiles\na / A           Add subscription / New profile\ne / x           Edit / Delete\nr / Space       Refresh / Toggle subscription\nEnter           Activate profile\no               Edit native JSON\ni / p / B / v   Import node / Preview / Roll back / Check"
         }
         Page::Rules => {
             "a / d / n       Edit routing / DNS / inbounds\nR               Refresh runtime rules"

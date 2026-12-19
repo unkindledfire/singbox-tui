@@ -170,8 +170,14 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::Continue;
         }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !self.management.input_modal_open()
+        {
             return Action::Quit;
+        }
+        if let Some(action) = self.management.modal_key(key) {
+            return action;
         }
         if let Some((_, action)) = self.confirm.take() {
             return if matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter) {
@@ -191,9 +197,6 @@ impl App {
         if self.page == Page::Logs && self.logs.searching {
             self.logs.search_key(key);
             return Action::Continue;
-        }
-        if let Some(action) = self.management.modal_key(key) {
-            return action;
         }
         if key
             .modifiers
@@ -488,6 +491,98 @@ pub(super) fn display_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_wizard_validates_and_keeps_the_name_when_going_back() {
+        let mut app = App::new(PathBuf::new());
+        app.page = Page::Profiles;
+        app.management
+            .snapshot
+            .subscriptions
+            .push(management::SubscriptionSummary {
+                name: "Existing".into(),
+                enabled: true,
+                nodes: 0,
+                used: 0,
+                total: None,
+                expire: None,
+            });
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let enter = key(KeyCode::Enter);
+        let escape = key(KeyCode::Esc);
+
+        app.key(key(KeyCode::Right));
+        assert!(matches!(app.key(key(KeyCode::Char('a'))), Action::Continue));
+        assert!(app.management.modal.is_some());
+        app.management.paste("   ");
+        assert!(matches!(app.key(enter), Action::Continue));
+        app.management.paste("Existing ");
+        assert!(matches!(app.key(enter), Action::Continue));
+        assert!(matches!(app.key(escape), Action::Continue));
+        assert!(
+            app.management.modal.is_none(),
+            "invalid names must stay on step one"
+        );
+
+        assert!(matches!(app.key(key(KeyCode::Char('a'))), Action::Continue));
+        app.management.paste("  Team  ");
+        assert!(matches!(app.key(enter), Action::Continue));
+        app.management.paste("ftp://example.test/list");
+        assert!(matches!(app.key(enter), Action::Continue));
+        assert!(app.management.modal.is_some());
+        assert!(matches!(app.key(escape), Action::Continue));
+        assert!(
+            app.management.modal.is_some(),
+            "Esc must return to step one"
+        );
+
+        assert!(matches!(app.key(enter), Action::Continue));
+        let url = format!("https://example.test/{}", "query".repeat(2_000));
+        app.management.paste(&format!("  {url}  "));
+        match app.key(enter) {
+            Action::Manage(management::Command::ImportSubscription {
+                name,
+                url: imported,
+            }) => {
+                assert_eq!(name, "Team");
+                assert_eq!(imported, url);
+            }
+            _ => panic!("valid subscription should be sent to the importer"),
+        }
+        assert!(app.management.modal.is_none());
+    }
+
+    #[test]
+    fn subscription_input_takes_priority_over_global_shortcuts() {
+        let mut app = App::new(PathBuf::new());
+        app.page = Page::Profiles;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.key(key(KeyCode::Char('a')));
+        let name = "q10jk?srv";
+        for ch in name.chars() {
+            assert!(matches!(app.key(key(KeyCode::Char(ch))), Action::Continue));
+        }
+        assert!(matches!(
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::Continue
+        ));
+        assert!(app.page == Page::Profiles);
+        assert!(!app.help);
+        assert!(matches!(app.key(key(KeyCode::Enter)), Action::Continue));
+
+        let url = "https://example.test/q10jk?query=srv";
+        for ch in url.chars() {
+            assert!(matches!(app.key(key(KeyCode::Char(ch))), Action::Continue));
+        }
+        assert!(app.page == Page::Profiles);
+        assert!(!app.help);
+        assert!(matches!(
+            app.key(key(KeyCode::Enter)),
+            Action::Manage(management::Command::ImportSubscription {name: submitted, url: target})
+                if submitted == name && target == url
+        ));
+        assert!(matches!(app.key(key(KeyCode::Char('q'))), Action::Quit));
+    }
 
     #[test]
     fn dashboard_and_settings_offer_kernel_download_without_a_cached_release() {

@@ -40,6 +40,8 @@ cargo run --locked -- --data-dir ./boxtui-data --config ./config.json --sing-box
 - `templates/` 中的 `route.json`、`dns.json` 和 `inbounds.json` 可用 `$EDITOR` 编辑。路由模板可定义本地或远程 `.srs` 规则集及自定义分流规则，模板内相对路径基于此目录。
 - `runtime/` 保存校验通过的当前配置和上一份备份。切换配置前会校验，生成的配置可在配置页预览。日志导出保存在 `logs/`。
 
+按 `3` 打开配置与订阅页，再按 `a`。输入名称并按 `Enter`，再粘贴 HTTP(S) 地址并按 `Enter` 提交。第二步按 `Esc` 返回修改名称。后台导入成功后，列表会显示节点数量，新节点可在配置预览或应用时参与编译。
+
 ## 快捷键
 
 | 页面 | 操作 |
@@ -49,7 +51,7 @@ cargo run --locked -- --data-dir ./boxtui-data --config ./config.json --sing-box
 | 仪表盘 | `u` 检查 sing-box 最新版本，`U` 下载或更新 |
 | 仪表盘 | `L` 局域网监听，`T` TUN，`P` 系统代理 |
 | 节点 | `←`/`→` 切换列表，`/` 搜索，`s` 排序，`t` 测单节点，`T` 测整组，`Enter` 选择 |
-| 配置与订阅 | `←`/`→` 切换列表，`a` 添加，`e` 编辑，`x` 删除，`Enter` 应用配置，`p` 预览，`B` 回滚 |
+| 配置与订阅 | `←`/`→` 切换列表，`a` 添加订阅，`A` 新建配置，`e` 编辑，`x` 删除，`Enter` 应用配置，`p` 预览，`B` 回滚 |
 | 配置与订阅 | `r` 刷新订阅，`Space` 启停订阅，`i` 导入，`o` 编辑原生 JSON。表单按 `Ctrl+S` 保存 |
 | 规则与模板 | `a` 编辑路由，`d` 编辑 DNS，`n` 编辑入站，`R` 刷新规则 |
 | 连接 | `/` 搜索，`s` 排序，`Space` 暂停，`x` 断开所选，`X` 断开全部 |

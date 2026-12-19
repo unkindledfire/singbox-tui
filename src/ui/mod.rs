@@ -140,34 +140,50 @@ fn apply(
 ) -> bool {
     match action {
         Action::Quit => return true,
-        Action::Send(command) => send(commands, command, "Kernel controller", app),
-        Action::Runtime(command) => send(
-            &services.runtime_commands,
-            command,
-            "Runtime controller",
-            app,
-        ),
+        Action::Send(command) => {
+            send(commands, command, "Kernel controller", app);
+        }
+        Action::Runtime(command) => {
+            send(
+                &services.runtime_commands,
+                command,
+                "Runtime controller",
+                app,
+            );
+        }
         Action::Confirm(message, command) => {
             app.confirm = Some((message, Action::Runtime(command)))
         }
-        Action::Manage(command) => send(
-            &services.management_commands,
-            command,
-            "Management controller",
-            app,
-        ),
+        Action::Manage(command) => {
+            let message = match &command {
+                management::Command::ImportSubscription { name, .. } => {
+                    Some(format!("Importing subscription {name}…"))
+                }
+                _ => None,
+            };
+            if send(
+                &services.management_commands,
+                command,
+                "Management controller",
+                app,
+            ) && let Some(message) = message
+            {
+                app.notify(NoticeLevel::Info, message);
+            }
+        }
         Action::Continue => (),
     }
     false
 }
 
-fn send<T>(sender: &mpsc::Sender<T>, command: T, name: &str, app: &mut App) {
+fn send<T>(sender: &mpsc::Sender<T>, command: T, name: &str, app: &mut App) -> bool {
     let message = match sender.try_send(command) {
-        Ok(()) => return,
+        Ok(()) => return true,
         Err(mpsc::error::TrySendError::Full(_)) => "is busy",
         Err(mpsc::error::TrySendError::Closed(_)) => "disconnected",
     };
     app.notify(NoticeLevel::Warning, format!("{name} {message}"));
+    false
 }
 
 fn render_terminal(
