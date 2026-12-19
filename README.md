@@ -9,27 +9,14 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
 **Linux／WSL**
 
 ```sh
-(
-  installer=$(mktemp) || exit 1
-  trap 'rm -f "$installer"' EXIT
-  source_url=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.0.3/install.sh
-  digest=d952e4868508cf8f0b75d383c7d0f5b183bca021b6b8806447b63076ae5d3be2
-  fetch_installer() {
-    curl -q --proto '=https' --proto-redir '=https' -fsSL \
-      --connect-timeout 8 --max-time 30 -o "$installer" "$1" &&
-      printf '%s  %s\n' "$digest" "$installer" | sha256sum -c -
-  }
-  if ! fetch_installer "https://v4.gh-proxy.org/$source_url"; then
-    printf '%s\n' 'Installer mirror failed. Trying GitHub.' >&2
-    fetch_installer "$source_url" || exit 1
-  fi
-  sh "$installer" --mirror
-) && . "$HOME/.config/boxtui/path.sh"
+(u=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.0.3/install.sh
+ f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT
+ get() { curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 -o "$f" "$1" &&
+   printf '%s  %s\n' d952e4868508cf8f0b75d383c7d0f5b183bca021b6b8806447b63076ae5d3be2 "$f" | sha256sum -c -; }
+ (get "https://v4.gh-proxy.org/$u" || get "$u") && sh "$f" --mirror) && . "$HOME/.config/boxtui/path.sh"
 ```
 
-安装后直接运行 `boxtui`。命令会为当前终端加载 PATH，安装器也会更新 Bash、Zsh 或登录 shell 的启动配置。可用 `--version v1.0.3` 固定版本，或用 `--install-dir PATH` 指定目录。
-
-上述命令优先通过 [v4.gh-proxy.org](https://v4.gh-proxy.org/) 下载安装脚本和发行包。脚本按固定 SHA-256 校验后执行，发行包默认选择最新稳定版，校验值来自官方 GitHub。镜像下载失败或校验不通过时会回退到官方链接。
+安装后直接运行 `boxtui`。脚本和发行包优先走 [v4.gh-proxy.org](https://v4.gh-proxy.org/)，下载或校验失败时回退到 GitHub。
 
 在仪表盘按 `u` 查看 sing-box 的最新稳定版，按 `U` 或点击 **Download / update** 下载或更新官方内核。确认后会自动校验发行包和配置，然后启动新版。若新版启动失败，boxtui 会尝试恢复原先运行的内核。
 
