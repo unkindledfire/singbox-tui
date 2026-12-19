@@ -17,7 +17,7 @@ package=boxtui-$version-linux-$arch
 archive=$package.tar.gz
 root=https://github.com/unkindledfire/singbox-tui/releases
 official=$root/download/$version/$archive
-mirror=https://gh-proxy.com/$official
+mirror=https://v4.gh-proxy.org/$official
 checksum=$root/download/$version/SHA256SUMS
 
 mkdir -p "$work/bin" "$work/$package"
@@ -86,7 +86,7 @@ run_installer direct --version "$version"
 assert_calls 'from GitHub' "$checksum" "$official"
 
 run_installer mirror-ok --mirror
-assert_calls 'via gh-proxy.com' "$root/latest" "$checksum" "$mirror"
+assert_calls 'via v4.gh-proxy.org' "$root/latest" "$checksum" "$mirror"
 cmp "$work/$package/boxtui" "$case_dir/install/boxtui"
 [ -f "$case_dir/home/.config/boxtui/path.sh" ]
 

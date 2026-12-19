@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 
 const API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const RELEASE_BASE: &str = "https://github.com/SagerNet/sing-box/releases/download/";
-const GITHUB_MIRROR: &str = "https://gh-proxy.com";
+const GITHUB_MIRROR: &str = "https://v4.gh-proxy.org";
 const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 160 * 1024 * 1024;
 const MAX_BINARY: u64 = 160 * 1024 * 1024;
@@ -155,7 +155,7 @@ fn http(proxy: Option<&str>, mirror: bool) -> Result<Client> {
                         | "release-assets.githubusercontent.com"
                         | "objects.githubusercontent.com"
                 )
-            ) || (mirror && attempt.url().host_str() == Some("gh-proxy.com"));
+            ) || (mirror && attempt.url().host_str() == Some("v4.gh-proxy.org"));
             if trusted && attempt.url().scheme() == "https" && attempt.previous().len() < 5 {
                 attempt.follow()
             } else {
@@ -263,7 +263,7 @@ async fn download_with_fallback(
                     .await
                     .with_context(|| {
                         format!(
-                            "gh-proxy.com failed ({mirror_error:#}); official download also failed"
+                            "v4.gh-proxy.org failed ({mirror_error:#}); official download also failed"
                         )
                     });
             }

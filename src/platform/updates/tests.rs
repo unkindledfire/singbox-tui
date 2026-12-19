@@ -109,7 +109,7 @@ fn rejects_bad_archive_length() {
 fn accelerated_url_wraps_only_the_official_asset_url() {
     let release = release("linux", "x86_64");
     let url = mirror_url(&release.download).unwrap();
-    assert_eq!(url.host_str(), Some("gh-proxy.com"));
+    assert_eq!(url.host_str(), Some("v4.gh-proxy.org"));
     assert_eq!(
         url.as_str(),
         format!("{GITHUB_MIRROR}/{}", release.download)

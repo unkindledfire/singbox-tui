@@ -408,7 +408,7 @@ impl Manager {
                     return Err(error.context("Saving GitHub download mirror preference"));
                 }
                 if enabled {
-                    "Enabled gh-proxy.com for sing-box downloads".into()
+                    "Enabled v4.gh-proxy.org for sing-box downloads".into()
                 } else {
                     "Using official GitHub links for sing-box downloads".into()
                 }
@@ -427,7 +427,7 @@ impl Manager {
                     path
                 } else {
                     let mirror = self.settings.preferences.github_mirror;
-                    let source = if mirror { " via gh-proxy.com" } else { "" };
+                    let source = if mirror { " via v4.gh-proxy.org" } else { "" };
                     self.notice(Ok(format!(
                         "Downloading sing-box {}{source}…",
                         release.version

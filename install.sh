@@ -10,7 +10,7 @@ usage() {
     printf '%s\n' 'Usage: install.sh [--version vMAJOR.MINOR.PATCH] [--install-dir PATH] [--mirror]' \
         'Install boxtui from GitHub Releases and add it to your shell PATH.' \
         'Defaults: latest stable release, $HOME/.local/bin.' \
-        '--mirror  Try gh-proxy.com for the archive, then fall back to GitHub.'
+        '--mirror  Try v4.gh-proxy.org for the archive, then fall back to GitHub.'
 }
 
 fail() {
@@ -143,9 +143,9 @@ verify_archive() (
 
 download_archive() {
     if [ "$use_mirror" -eq 1 ]; then
-        printf 'Downloading %s via gh-proxy.com\n' "$archive"
+        printf 'Downloading %s via v4.gh-proxy.org\n' "$archive"
         if download --retry 0 --connect-timeout 8 --max-time 45 \
-            -o "$work/$archive" "https://gh-proxy.com/$url/$archive" && verify_archive; then
+            -o "$work/$archive" "https://v4.gh-proxy.org/$url/$archive" && verify_archive; then
             return
         fi
         printf '%s\n' 'Mirror download or checksum failed. Trying GitHub.' >&2

@@ -562,7 +562,7 @@ fn settings_lines(data: &Snapshot) -> [String; 10] {
         format!(
             "[M] Download mirror  {}",
             if data.github_mirror {
-                "gh-proxy.com"
+                "v4.gh-proxy.org"
             } else {
                 "Off"
             }
@@ -788,7 +788,7 @@ mod tests {
         view.snapshot.github_mirror = true;
         assert_eq!(
             settings_lines(&view.snapshot)[0],
-            "[M] Download mirror  gh-proxy.com"
+            "[M] Download mirror  v4.gh-proxy.org"
         );
     }
 }
