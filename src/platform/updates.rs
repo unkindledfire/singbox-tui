@@ -85,6 +85,14 @@ impl Target {
 }
 
 impl Release {
+    pub fn install_path(&self, directory: &Path) -> PathBuf {
+        let executable = match self.archive {
+            Archive::Zip => "sing-box.exe",
+            Archive::TarGz => "sing-box",
+        };
+        directory.join(&self.version).join(executable)
+    }
+
     fn from_response(response: ReleaseResponse, target: Target) -> Result<Self> {
         let version = response.tag_name.strip_prefix('v').unwrap_or_default();
         ensure!(
@@ -248,13 +256,13 @@ fn verify_digest(expected: &str, digest: Sha256) -> Result<()> {
 }
 
 fn unpack(release: &Release, directory: &Path, mut archive: NamedTempFile) -> Result<PathBuf> {
-    let directory = directory.join(&release.version);
-    fs::create_dir_all(&directory).context("creating versioned kernel directory")?;
-    let executable = match release.archive {
-        Archive::Zip => "sing-box.exe",
-        Archive::TarGz => "sing-box",
-    };
-    let path = directory.join(executable);
+    let path = release.install_path(directory);
+    let directory = path.parent().context("kernel executable has no parent")?;
+    fs::create_dir_all(directory).context("creating versioned kernel directory")?;
+    let executable = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid kernel filename")?;
     let folder = release
         .download
         .path_segments()

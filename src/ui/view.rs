@@ -9,7 +9,7 @@ use ratatui::{
 use crate::core::{KernelState, NoticeLevel};
 
 use super::{
-    app::{App, Hit, Page, Toast, display_text},
+    app::{App, Hit, HitMap, Page, Toast, display_text},
     manage,
     runtime::{self, bytes, log_color},
 };
@@ -148,7 +148,7 @@ fn draw_tabs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Line::from(segments), area);
 }
 
-fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let mut details = vec![detail(
         "Version",
         app.version.as_deref().unwrap_or("Unavailable"),
@@ -197,7 +197,15 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         (kernel, network, traffic, Rect::default())
     };
     let inner = panel(frame, kernel, " Kernel ");
-    frame.render_widget(Paragraph::new(details).wrap(Wrap { trim: true }), inner);
+    if !inner.is_empty() {
+        let [actions, info] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        draw_kernel_actions(frame, actions, &mut app.hits);
+        if let Some(release) = &app.management.snapshot.release {
+            details.insert(1, detail("Latest", display_text(release)));
+        }
+        frame.render_widget(Paragraph::new(details).wrap(Wrap { trim: true }), info);
+    }
     if !traffic.is_empty() {
         runtime::draw_traffic(frame, traffic, &app.runtime);
     }
@@ -206,6 +214,31 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     if !quotas.is_empty() {
         manage::draw_overview(frame, quotas, &app.management.snapshot);
+    }
+}
+
+fn draw_kernel_actions(frame: &mut Frame<'_>, area: Rect, hits: &mut HitMap) {
+    let labels = if area.width >= 39 {
+        ["[U] Download / update", "[u] Check release"]
+    } else if area.width >= 30 {
+        ["[U] Download", "[u] Check release"]
+    } else {
+        ["[U] Download", "[u] Check"]
+    };
+    let style = Style::default().fg(Color::Cyan);
+    let mut column = area.x;
+    for (text, hit) in labels
+        .into_iter()
+        .zip([Hit::DownloadKernel, Hit::CheckKernelRelease])
+    {
+        let width = (text.len() as u16).min(area.right().saturating_sub(column));
+        if width == 0 {
+            break;
+        }
+        let button = Rect::new(column, area.y, width, 1);
+        frame.render_widget(Line::styled(text, style), button);
+        hits.0.push((button, hit));
+        column = button.right().saturating_add(1);
     }
 }
 
@@ -283,8 +316,8 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
             "←/→ Focus  a Add  e Edit  x Delete  r Refresh  i Import  p Preview  ? Help".into()
         }
         Page::Rules => "a Routing/rule sets  d DNS  n Inbounds  R Refresh  ? Help".into(),
-        Page::Settings => "e Edit settings  u Check update  U Install  ? Help".into(),
-        Page::Dashboard if area.width < 50 => "? Help  q Quit".into(),
+        Page::Settings => "e Edit settings  u Check release  U Download / update  ? Help".into(),
+        Page::Dashboard if area.width < 50 => "U Download  ? Help  q Quit".into(),
         Page::Dashboard => "s Start  x Stop  r Restart  v Check  m Mode  ? Help  q Quit".into(),
         Page::Logs if app.logs.searching => format!("/{}  Enter apply  Esc clear", app.logs.query),
         Page::Logs if !app.logs.query.is_empty() => {
@@ -323,7 +356,7 @@ pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
 fn draw_help(frame: &mut Frame<'_>, area: Rect, page: Page) {
     let keys = match page {
         Page::Dashboard => {
-            "s / x / r       Start / Stop / Restart\nv               Check configuration\nm               Cycle routing mode\nL / T / P       LAN / TUN / System proxy"
+            "u / U           Check / download sing-box\ns / x / r       Start / Stop / Restart\nv               Check configuration\nm               Cycle routing mode\nL / T / P       LAN / TUN / System proxy"
         }
         Page::Proxies => {
             "← / →           Focus groups / nodes\nEnter           Pick node\ns               Cycle sort order\nt / T           Test node / whole group\n/               Search nodes\nR               Refresh runtime data"
@@ -341,7 +374,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, page: Page) {
             "d / i / w / e   Toggle debug / info / warning / error\nSpace           Pause or resume following\n← / →           Scroll horizontally\n/               Search logs\nE               Export visible filter"
         }
         Page::Settings => {
-            "e               Edit settings\nu / U           Check / install kernel update\n← / →           Scroll horizontally"
+            "e               Edit settings\nu / U           Check / download sing-box\n← / →           Scroll horizontally"
         }
     };
     let height = 8 + keys.lines().count() as u16;
@@ -394,9 +427,40 @@ fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast) {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
+    use crate::{management, ui::app::Action};
+
+    #[test]
+    fn dashboard_download_button_opens_confirmation() {
+        for (width, height) in [(80, 24), (24, 8)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::new("config.json".into());
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let (button, _) = app
+                .hits
+                .0
+                .iter()
+                .find(|(_, hit)| matches!(hit, Hit::DownloadKernel))
+                .unwrap();
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: button.x,
+                row: button.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(matches!(app.mouse(click), Action::Continue));
+            assert!(app.confirm.is_some());
+            assert!(matches!(
+                app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                Action::Manage(management::Command::InstallUpdate)
+            ));
+        }
+    }
 
     #[test]
     fn draws_help_and_logs_in_small_terminals() {

@@ -3,7 +3,7 @@ mod process;
 
 use std::{
     future::{Future, pending},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -36,6 +36,11 @@ pub enum Command {
     Apply(Rendered, oneshot::Sender<Result<()>>),
     Rollback(oneshot::Sender<Result<()>>),
     SetExecutable(Option<std::path::PathBuf>),
+    ActivateExecutable {
+        path: PathBuf,
+        config: Option<Rendered>,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +206,15 @@ impl Supervisor {
                             version = version_query(Arc::clone(&input));
                             version_pending = true;
                         }
+                        Some(Command::ActivateExecutable { path, config, reply }) => {
+                            preparation = None;
+                            let result = self.activate_executable(Arc::make_mut(&mut input), path, config).await;
+                            if result.is_ok() {
+                                version = version_query(Arc::clone(&input));
+                                version_pending = true;
+                            }
+                            let _ = reply.send(result);
+                        }
                         Some(command) => {
                             if let Some(intent) = self.intent(command, preparation.is_some()).await {
                                 let input = Arc::clone(&input);
@@ -346,11 +360,93 @@ impl Supervisor {
 
     async fn checked(&self, input: &Input, rendered: &Rendered) -> Result<Prepared> {
         let result = kernel::validate_rendered(input, rendered).await?;
+        self.accept_validation(result).await
+    }
+
+    async fn accept_validation(&self, result: Validation) -> Result<Prepared> {
         self.diagnostics(LogStream::Stdout, &result.output.stdout)
             .await;
         self.diagnostics(LogStream::Stderr, &result.output.stderr)
             .await;
         result.prepared.context("sing-box check failed · 6 Logs")
+    }
+
+    async fn activate_executable(
+        &mut self,
+        input: &mut Input,
+        path: PathBuf,
+        config: Option<Rendered>,
+    ) -> Result<()> {
+        if config.is_none()
+            && let Some(running) = &mut self.running
+            && running.config.uses_executable(&path)
+            && matches!(running.process.poll_exit(), Ok(None))
+        {
+            input.executable = Some(path);
+            return Ok(());
+        }
+        let next = Input {
+            executable: Some(path),
+            ..input.clone()
+        };
+        let validation = match &config {
+            Some(config) => kernel::validate_rendered(&next, config).await?,
+            None => kernel::validate(&next).await?,
+        };
+        let prepared = self.accept_validation(validation).await?;
+        let rendered = prepared.rendered().await?;
+        self.emit(Event::State(KernelState::Starting)).await;
+        let previous = match self.stop_running().await {
+            Ok(previous) => previous,
+            Err(error) => {
+                self.emit(Event::State(KernelState::Failed)).await;
+                return Err(error);
+            }
+        };
+
+        let result = async {
+            let mut running = Running::start(prepared, &self.events).await?;
+            confirm_running(&mut running).await?;
+            if config.is_some() {
+                self.save_config(input, &rendered)?;
+            }
+            self.publish_running(running).await;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            if let Some(previous) = previous {
+                let restored = async {
+                    let mut running = Running::start(previous, &self.events).await?;
+                    confirm_running(&mut running).await?;
+                    self.publish_running(running).await;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                match restored {
+                    Ok(()) => return Err(error.context("Previous sing-box restored")),
+                    Err(rollback) => {
+                        self.emit(Event::State(KernelState::Failed)).await;
+                        return Err(error.context(format!(
+                            "Could not restore previous sing-box: {rollback:#}"
+                        )));
+                    }
+                }
+            }
+            self.emit(Event::State(KernelState::Failed)).await;
+            return Err(error);
+        }
+        input.executable = next.executable;
+        self.last_applied = Some(rendered);
+        Ok(())
+    }
+
+    async fn publish_running(&mut self, running: Running) {
+        let endpoint = running.config.endpoint().await.unwrap_or(None);
+        let state = running.state();
+        self.running = Some(running);
+        let _ = self.runtime.send(endpoint).await;
+        self.emit(Event::State(state)).await;
     }
 
     async fn apply_config(&mut self, input: &mut Input, rendered: Rendered) -> Result<()> {
@@ -360,17 +456,7 @@ impl Supervisor {
             if was_running {
                 self.replace_running(prepared, &rendered).await?;
             }
-            if let Some(previous) = &self.last_applied
-                && previous.bytes != rendered.bytes
-            {
-                write_backup(input, previous)?;
-            }
-            write_atomic(&input.runtime.join("config.json"), &rendered.bytes)?;
-            write_atomic(
-                &input.runtime.join("config.cwd"),
-                &serde_json::to_vec(&rendered.working_dir)?,
-            )?;
-            Ok::<(), anyhow::Error>(())
+            self.save_config(input, &rendered)
         }
         .await;
         if let Err(error) = result {
@@ -388,9 +474,24 @@ impl Supervisor {
             return Err(error);
         }
 
-        input.config = input.runtime.join("config.json");
-        input.working_dir = Some(rendered.working_dir.clone());
         self.last_applied = Some(rendered);
+        Ok(())
+    }
+
+    fn save_config(&self, input: &mut Input, rendered: &Rendered) -> Result<()> {
+        if let Some(previous) = &self.last_applied
+            && previous.bytes != rendered.bytes
+        {
+            write_backup(input, previous)?;
+        }
+        write_atomic(
+            &input.runtime.join("config.cwd"),
+            &serde_json::to_vec(&rendered.working_dir)?,
+        )?;
+        let config = input.runtime.join("config.json");
+        write_atomic(&config, &rendered.bytes)?;
+        input.config = config;
+        input.working_dir = Some(rendered.working_dir.clone());
         Ok(())
     }
 
@@ -458,12 +559,17 @@ impl Supervisor {
     }
 
     async fn stop(&mut self) -> Result<()> {
-        if let Some(mut running) = self.running.take() {
-            let _ = self.runtime.send(None).await;
-            running.process.stop().await.context("stopping sing-box")?;
-            running.logs.finish().await;
-        }
-        Ok(())
+        self.stop_running().await.map(|_| ())
+    }
+
+    async fn stop_running(&mut self) -> Result<Option<Prepared>> {
+        let Some(mut running) = self.running.take() else {
+            return Ok(None);
+        };
+        let _ = self.runtime.send(None).await;
+        running.process.stop().await.context("stopping sing-box")?;
+        running.logs.finish().await;
+        Ok(Some(running.config))
     }
 
     async fn fail(&self, error: anyhow::Error) {
@@ -633,5 +739,97 @@ async fn stream_logs(
                 return;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod update_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn executable(directory: &Path, name: &str, check: i32, run: &str) -> PathBuf {
+        let path = directory.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\ncase \"$1\" in\n check) exit {check} ;;\n run) {run} ;;\nesac\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn kernel_update_checks_before_cutover_and_restores_on_startup_failure() {
+        process::initialize().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let old = executable(directory.path(), "original", 0, "exec sleep 30");
+        let invalid = executable(directory.path(), "invalid", 1, "exit 0");
+        let crashing = executable(directory.path(), "crashing", 0, "exit 7");
+        let new = executable(directory.path(), "new", 0, "exec sleep 30");
+        let mut input = Input {
+            executable: None,
+            config: directory.path().join("config.json"),
+            runtime: directory.path().to_path_buf(),
+            working_dir: None,
+        };
+        let (events, _event_rx) = mpsc::channel(32);
+        let (runtime, _runtime_rx) = mpsc::channel(16);
+        let mut supervisor = Supervisor {
+            events,
+            running: None,
+            runtime,
+            last_applied: None,
+        };
+        supervisor
+            .activate_executable(
+                &mut input,
+                old.clone(),
+                Some(Rendered {
+                    bytes: b"{}".to_vec(),
+                    working_dir: directory.path().to_path_buf(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&input.config).unwrap(), b"{}");
+        let original_pid = supervisor.running.as_ref().unwrap().process.id();
+        supervisor
+            .activate_executable(&mut input, old.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.running.as_ref().unwrap().process.id(),
+            original_pid
+        );
+        assert!(
+            supervisor
+                .activate_executable(&mut input, invalid, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            supervisor.running.as_ref().unwrap().process.id(),
+            original_pid
+        );
+
+        let failure = supervisor
+            .activate_executable(&mut input, crashing, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{failure:#}").contains("Previous sing-box restored"));
+        assert_eq!(input.executable.as_ref(), Some(&old));
+        let restored_pid = supervisor.running.as_ref().unwrap().process.id();
+        assert_ne!(restored_pid, original_pid);
+
+        supervisor
+            .activate_executable(&mut input, new.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(input.executable.as_ref(), Some(&new));
+        assert_ne!(
+            supervisor.running.as_ref().unwrap().process.id(),
+            restored_pid
+        );
+        supervisor.stop().await.unwrap();
     }
 }

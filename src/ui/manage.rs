@@ -340,14 +340,6 @@ impl Management {
             },
             Page::Settings => match code {
                 KeyCode::Char('e') => Command::EditSettings,
-                KeyCode::Char('u') => Command::CheckUpdate,
-                KeyCode::Char('U') => {
-                    *confirm = Some((
-                        "Install the official sing-box release?",
-                        Action::Manage(Command::InstallUpdate),
-                    ));
-                    return Action::Continue;
-                }
                 KeyCode::Left => {
                     self.settings_horizontal = self.settings_horizontal.saturating_sub(8);
                     return Action::Continue;

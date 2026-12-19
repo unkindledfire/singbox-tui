@@ -47,6 +47,10 @@ pub struct Output {
 }
 
 impl Prepared {
+    pub fn uses_executable(&self, path: &Path) -> bool {
+        self.executable == path
+    }
+
     pub async fn rendered(&self) -> Result<Rendered> {
         Ok(Rendered {
             bytes: fs::read(self.config.path()).await?,

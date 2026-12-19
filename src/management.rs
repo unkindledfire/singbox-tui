@@ -399,36 +399,57 @@ impl Manager {
                 "System proxy setting updated".into()
             }
             Command::CheckUpdate => {
-                let release =
-                    platform::latest(self.settings.preferences.download_proxy.as_deref()).await?;
-                let message = format!("Latest stable: {}", release.version);
-                self.release = Some(release);
-                message
+                let release = self.check_kernel_release().await?;
+                format!("Latest stable: {}", release.version)
             }
             Command::InstallUpdate => {
-                let release = self.release.as_ref().context("Check for a release first")?;
-                let path = platform::install(
-                    release,
-                    &self.settings.data_dir.join("bin"),
-                    self.settings.preferences.download_proxy.as_deref(),
-                )
-                .await?;
-                core::verify_kernel(&path).await?;
-                self.settings.save_kernel(path.clone())?;
-                self.requests
-                    .send(core::Command::SetExecutable(Some(path)))
-                    .await?;
-                if self.active.is_none()
-                    && !self.settings.explicit_config
-                    && !self.settings.config_path.try_exists()?
-                    && let Some(index) =
-                        self.profiles.iter().position(|item| item.name == "Default")
+                let release = self.check_kernel_release().await?.clone();
+                let directory = self.settings.data_dir.join("bin");
+                let path = release.install_path(&directory);
+                let path = if self.settings.sing_box.as_deref() == Some(path.as_path())
+                    && path.try_exists()?
                 {
-                    self.activate(index).await?;
-                    "Kernel installed. Press s to start.".into()
+                    path
                 } else {
-                    "Kernel installed. Restart to use the new version.".into()
-                }
+                    self.notice(Ok(format!("Downloading sing-box {}…", release.version)))
+                        .await;
+                    platform::install(
+                        &release,
+                        &directory,
+                        self.settings.preferences.download_proxy.as_deref(),
+                    )
+                    .await?
+                };
+                core::verify_kernel(&path).await?;
+                let initial_profile = self.initial_kernel_profile()?;
+                self.notice(Ok(format!("Starting sing-box {}…", release.version)))
+                    .await;
+                let (reply, result) = oneshot::channel();
+                self.requests
+                    .send(core::Command::ActivateExecutable {
+                        path: path.clone(),
+                        config: initial_profile.as_ref().map(|(_, config)| config.clone()),
+                        reply,
+                    })
+                    .await?;
+                result.await.context("Kernel controller disconnected")??;
+
+                let saved_kernel = self.settings.save_kernel(path.clone());
+                self.settings.sing_box = Some(path);
+                let saved_profile = if let Some((name, config)) = initial_profile {
+                    let saved = self.library.select(Some(&name));
+                    self.active = Some(name);
+                    self.rendered = Some(config);
+                    saved
+                } else {
+                    Ok(())
+                };
+                saved_kernel.context("sing-box is running, but its path could not be saved")?;
+                saved_profile.context("sing-box is running, but the profile could not be saved")?;
+                format!(
+                    "Kernel installed and running (sing-box {})",
+                    release.version
+                )
             }
             Command::Rollback => {
                 let (reply, result) = oneshot::channel();
@@ -452,6 +473,39 @@ impl Manager {
             }
         };
         Ok(Some(message))
+    }
+
+    async fn check_kernel_release(&mut self) -> Result<&platform::Release> {
+        self.notice(Ok(
+            "Checking for the latest official sing-box release…".into()
+        ))
+        .await;
+        let release = platform::latest(self.settings.preferences.download_proxy.as_deref()).await?;
+        Ok(self.release.insert(release))
+    }
+
+    fn initial_kernel_profile(&mut self) -> Result<Option<(String, Rendered)>> {
+        if self.active.is_some()
+            || self.settings.explicit_config
+            || self.settings.config_path.try_exists()?
+        {
+            return Ok(None);
+        }
+
+        let is_default = |entry: &Entry| entry.name.eq_ignore_ascii_case("Default");
+        if !self.profiles.iter().any(is_default) {
+            self.library.create("Default")?;
+            self.profiles = self.library.list()?;
+        }
+        let entry = self
+            .profiles
+            .iter()
+            .find(|entry| is_default(entry))
+            .context("Default profile is missing")?;
+        let config = self
+            .library
+            .render(entry, &self.settings.preferences, &self.store)?;
+        Ok(Some((entry.name.clone(), config)))
     }
 
     fn persist(&mut self, updated: Store) -> Result<()> {

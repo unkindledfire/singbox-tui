@@ -59,6 +59,8 @@ pub(super) enum Action {
 #[derive(Clone)]
 pub(super) enum Hit {
     Page(Page),
+    CheckKernelRelease,
+    DownloadKernel,
     Group(String),
     Node { group: String, node: String },
     Connection(String),
@@ -221,6 +223,9 @@ impl App {
                 return Action::Send(Command::Restart);
             }
             KeyCode::Char('v') => return Action::Send(Command::Check),
+            KeyCode::Char('u' | 'U') if matches!(self.page, Page::Dashboard | Page::Settings) => {
+                return self.kernel_update(key.code == KeyCode::Char('U'));
+            }
             KeyCode::Char('m') if self.page == Page::Dashboard => return self.runtime.next_mode(),
             KeyCode::Char('1'..='6') => {
                 if let KeyCode::Char(ch) = key.code {
@@ -249,6 +254,25 @@ impl App {
         Action::Continue
     }
 
+    fn kernel_update(&mut self, download: bool) -> Action {
+        if self.management.busy {
+            self.notify(
+                NoticeLevel::Warning,
+                "Another management operation is in progress".into(),
+            );
+            return Action::Continue;
+        }
+        if download {
+            self.confirm = Some((
+                "Download or update the official sing-box kernel?",
+                Action::Manage(management::Command::InstallUpdate),
+            ));
+            Action::Continue
+        } else {
+            Action::Manage(management::Command::CheckUpdate)
+        }
+    }
+
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Action {
         if self.help || self.confirm.is_some() || self.management.modal.is_some() {
             return Action::Continue;
@@ -263,6 +287,8 @@ impl App {
                             self.page = page;
                             Action::Continue
                         }
+                        Hit::CheckKernelRelease => self.kernel_update(false),
+                        Hit::DownloadKernel => self.kernel_update(true),
                         hit @ (Hit::Subscription(_) | Hit::Profile(_)) => {
                             self.management.click(hit)
                         }
@@ -462,6 +488,26 @@ pub(super) fn display_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_and_settings_offer_kernel_download_without_a_cached_release() {
+        for page in [Page::Dashboard, Page::Settings] {
+            let mut app = App::new(PathBuf::new());
+            app.page = page;
+            let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+
+            assert!(matches!(
+                app.key(key('u')),
+                Action::Manage(management::Command::CheckUpdate)
+            ));
+            assert!(matches!(app.key(key('U')), Action::Continue));
+            assert!(app.confirm.is_some());
+            assert!(matches!(
+                app.key(key('y')),
+                Action::Manage(management::Command::InstallUpdate)
+            ));
+        }
+    }
 
     #[test]
     fn scrolling_keeps_position_when_new_lines_arrive() {

@@ -128,7 +128,7 @@ jobs:
           下载并解压适合系统和架构的压缩包，运行其中的 `boxtui` 或 `boxtui.exe`。
 
           - Linux 与 WSL2 使用 Linux 产物。Windows Terminal 使用 Windows 产物。
-          - 内核需另外安装，也可在设置中按 `u` 检查更新、按 `U` 下载。
+          - 在仪表盘按 `u` 检查 sing-box 最新版，按 `U` 下载或更新。确认安装后会启动新版内核。
           - 使用 `SHA256SUMS` 校验下载文件。压缩包内含使用说明和许可证。
           NOTES
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
