@@ -117,10 +117,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          Linux 与 WSL2 用户可运行项目 README 中的一键安装命令，或下载适合架构的压缩包，解压后运行 `boxtui`。
+          Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#安装与启动)，或下载适合架构的压缩包，解压后运行 `boxtui`。
 
           - 在仪表盘按 `u` 检查 sing-box 最新版，按 `U` 下载或更新。确认安装后会启动新版内核。
-          - 一键安装可用 `--mirror` 加速下载，内核下载加速可在设置页按 `M` 开启。
+          - 一键安装优先通过 v4.gh-proxy.org 下载脚本和发行包，校验后安装。内核下载加速可在设置页按 `M` 开启。
           - 使用 `SHA256SUMS` 校验下载文件。压缩包内含使用说明和许可证。
           NOTES
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
