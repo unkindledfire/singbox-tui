@@ -9,10 +9,12 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
 **Linux／WSL**
 
 ```sh
-(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSLo "$installer" https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.sh && sh "$installer")
+(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT &&
+  curl -fsSLo "$installer" https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.sh &&
+  sh "$installer") && . "$HOME/.config/boxtui/path.sh"
 ```
 
-安装后运行 `"$HOME/.local/bin/boxtui"`。可用 `--version v1.0.0` 固定版本，或用 `--install-dir PATH` 指定目录。
+安装后直接运行 `boxtui`。命令会为当前终端加载 PATH，安装器也会更新 Bash、Zsh 或登录 shell 的启动配置。可用 `--version v1.0.0` 固定版本，或用 `--install-dir PATH` 指定目录。
 
 **Windows PowerShell**
 
@@ -23,13 +25,16 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
         Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.ps1' -OutFile $installer -ErrorAction Stop
         Unblock-File -LiteralPath $installer -ErrorAction Stop
         powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $installer
+        if ($LASTEXITCODE -ne 0) { throw 'boxtui installation failed.' }
+        $bin = Join-Path $env:LOCALAPPDATA 'Programs\boxtui'
+        $env:Path = (@($bin) + @($env:Path -split ';' | Where-Object { $_ -ne $bin })) -join ';'
     } finally {
         Remove-Item -LiteralPath $installer -ErrorAction SilentlyContinue
     }
 }
 ```
 
-安装后运行 `& "$env:LOCALAPPDATA\Programs\boxtui\boxtui.exe"`。可用 `-Version v1.0.0` 固定版本，或用 `-InstallDir PATH` 指定目录。
+安装后直接运行 `boxtui`。安装器会更新用户 PATH。可用 `-Version v1.0.0` 固定版本，或用 `-InstallDir PATH` 指定目录。
 
 启动 boxtui 前可准备带运行时 API 支持的 sing-box。也可先启动 boxtui，在设置页按 `u` 检查更新、`U` 下载官方内核。
 

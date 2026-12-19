@@ -7,7 +7,7 @@ install_dir=
 
 usage() {
     printf '%s\n' 'Usage: install.sh [--version vMAJOR.MINOR.PATCH] [--install-dir PATH]' \
-        'Install boxtui from GitHub Releases for the current user.' \
+        'Install boxtui from GitHub Releases and add it to your shell PATH.' \
         'Defaults: latest stable release, $HOME/.local/bin.'
 }
 
@@ -40,18 +40,58 @@ case "$(uname -m)" in
     *) fail "supported Linux architectures are x86-64 and ARM64" ;;
 esac
 
-for command in curl tar sha256sum awk grep; do
+for command in curl tar sha256sum awk grep sed; do
     command -v "$command" >/dev/null 2>&1 || fail "$command is required"
 done
 
-if [ -z "$install_dir" ]; then
-    [ -n "${HOME:-}" ] || fail "set HOME or pass --install-dir"
-    install_dir=$HOME/.local/bin
-fi
+[ -n "${HOME:-}" ] || fail "HOME is required to update your shell PATH"
+install_dir=${install_dir:-$HOME/.local/bin}
 case "$install_dir" in
     /*) ;;
     *) install_dir="$(pwd)/$install_dir" ;;
 esac
+case "$install_dir" in
+    *:*|*'
+'*) fail "the install directory cannot contain a colon or newline" ;;
+esac
+
+install_shell_path() (
+    path_dir=$HOME/.config/boxtui
+    hook='[ ! -r "$HOME/.config/boxtui/path.sh" ] || . "$HOME/.config/boxtui/path.sh"'
+    mkdir -p -- "$path_dir"
+    path_file=$(mktemp "$path_dir/.path.XXXXXXXX")
+    trap 'rm -f -- "$path_file"' EXIT
+    escaped_dir=$(printf '%s' "$install_dir" | sed "s/'/'\\\\''/g")
+    {
+        printf '%s\n' 'case :${PATH-}: in'
+        printf "    *:'%s':*) ;;\n" "$escaped_dir"
+        printf "    *) export PATH='%s'%s ;;\n" "$escaped_dir" '${PATH:+:$PATH}'
+        printf '%s\n' 'esac'
+    } > "$path_file"
+    mv -fT -- "$path_file" "$path_dir/path.sh"
+
+    add_hook() {
+        if [ -f "$1" ] && grep -Fqx -- "$hook" "$1"; then
+            return
+        fi
+        printf '\n# boxtui PATH\n%s\n' "$hook" >> "$1"
+    }
+
+    add_hook "$HOME/.profile"
+    if [ -f "$HOME/.bash_profile" ]; then
+        add_hook "$HOME/.bash_profile"
+    elif [ -f "$HOME/.bash_login" ]; then
+        add_hook "$HOME/.bash_login"
+    fi
+    shell=${SHELL:-}
+    if [ -f "$HOME/.bashrc" ] || [ "${shell##*/}" = bash ]; then
+        add_hook "$HOME/.bashrc"
+    fi
+    zsh_dir=${ZDOTDIR:-$HOME}
+    if [ -f "$zsh_dir/.zshrc" ] || [ "${shell##*/}" = zsh ]; then
+        add_hook "$zsh_dir/.zshrc"
+    fi
+)
 
 download() {
     curl -q --proto '=https' --proto-redir '=https' -fsSL \
@@ -106,7 +146,9 @@ actual=$("$candidate" --version) || fail "downloaded boxtui could not run"
 [ "$actual" = "boxtui ${version#v}" ] || fail "expected boxtui ${version#v}, got $actual"
 
 mv -fT -- "$candidate" "$install_dir/boxtui"
+install_shell_path
 printf 'Installed %s at %s\n' "$actual" "$install_dir/boxtui"
 if [ "$(command -v boxtui || true)" != "$install_dir/boxtui" ]; then
-    printf 'Run the installed file or add %s to PATH.\n' "$install_dir"
+    printf '%s\n' 'Run boxtui in a new shell, or reload PATH now with:' \
+        '  . "$HOME/.config/boxtui/path.sh"'
 fi

@@ -66,6 +66,88 @@ function Expand-ReleaseExecutable([string] $Archive, [string] $EntryName, [strin
     }
 }
 
+function Get-PathWithInstallDir(
+    [string] $PathValue, [string] $Directory, [bool] $ExpandEntries, [bool] $KeepOriginalEntry
+) {
+    if (-not $PathValue) {
+        return $Directory
+    }
+    $target = $Directory.Replace('/', '\').TrimEnd('\')
+    $preferred = $Directory
+    $matched = $false
+    $otherEntries = foreach ($part in $PathValue.Split(';')) {
+        $normalized = $part.Trim().Trim('"')
+        if ($ExpandEntries) {
+            $normalized = [Environment]::ExpandEnvironmentVariables($normalized)
+        }
+        $normalized = $normalized.Replace('/', '\').TrimEnd('\')
+        if ([StringComparer]::OrdinalIgnoreCase.Equals($normalized, $target)) {
+            if ($KeepOriginalEntry -and -not $matched) {
+                $preferred = $part
+            }
+            $matched = $true
+        }
+        else {
+            $part
+        }
+    }
+    return (@($preferred) + $otherEntries) -join ';'
+}
+
+function Send-UserEnvironmentChange {
+    try {
+        if (-not ('BoxTui.Installer.NativeMethods' -as [type])) {
+            Add-Type -Namespace BoxTui.Installer -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr window, uint message, System.UIntPtr wParam, string lParam,
+    uint flags, uint timeout, out System.UIntPtr result);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG.
+        [void] [BoxTui.Installer.NativeMethods]::SendMessageTimeout(
+            [IntPtr] 0xffff, 0x001a, [UIntPtr]::Zero, 'Environment', 2, 100, [ref] $result
+        )
+    }
+    catch {
+        Write-Verbose "Could not notify existing Windows processes of the new user PATH: $_"
+    }
+}
+
+function Add-InstallDirToPath([string] $Directory) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $original = $key.GetValue(
+            'Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($null -ne $original) {
+            $kind = $key.GetValueKind('Path')
+        }
+        if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+            throw 'The user PATH has an unsupported registry value type.'
+        }
+        $expand = $kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($expand -and [Environment]::ExpandEnvironmentVariables($Directory) -cne $Directory) {
+            throw 'The installation path contains an environment reference that would change in PATH.'
+        }
+        $updated = Get-PathWithInstallDir $original $Directory $expand $true
+        $changed = $updated -cne $original
+        if ($changed) {
+            $key.SetValue('Path', $updated, $kind)
+        }
+    }
+    finally {
+        $key.Dispose()
+    }
+
+    $env:Path = Get-PathWithInstallDir $env:Path $Directory $false $false
+    if ($changed) {
+        Send-UserEnvironmentChange
+    }
+}
+
 if (-not $InstallDir) {
     if (-not $env:LOCALAPPDATA) {
         throw 'Set -InstallDir when LOCALAPPDATA is unavailable.'
@@ -73,6 +155,9 @@ if (-not $InstallDir) {
     $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\boxtui'
 }
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+if ($InstallDir.Contains(';')) {
+    throw 'The installation path must not contain a PATH separator (;).'
+}
 $architecture = Get-ReleaseArchitecture
 
 $repository = 'unkindledfire/singbox-tui'
@@ -138,8 +223,9 @@ try {
         [IO.File]::Move($executable, $destination)
     }
 
+    Add-InstallDirToPath $InstallDir
     Write-Host "Installed boxtui $Version to $destination"
-    Write-Host ("Run: & '" + $destination.Replace("'", "''") + "'")
+    Write-Host 'Run: boxtui'
 }
 finally {
     if ($PSVersionTable.PSVersion.Major -eq 5) {

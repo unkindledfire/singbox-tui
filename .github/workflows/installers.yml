@@ -28,11 +28,31 @@ jobs:
         shell: bash
         run: |
           sh -n install.sh
+          export HOME="$RUNNER_TEMP/test-home"
+          export SHELL="$(command -v bash)"
+          mkdir -p "$HOME"
+          printf 'export BOXTUI_TEST_PROFILE=preserved\n' > "$HOME/.bash_profile"
           destination="$RUNNER_TEMP/boxtui test"
           sh install.sh --install-dir "$destination"
-          version=$("$destination/boxtui" --version)
+          . "$HOME/.config/boxtui/path.sh"
+          test "$(command -v boxtui)" = "$destination/boxtui"
+          version=$(boxtui --version)
           sh install.sh --version "v${version#boxtui }" --install-dir "$destination"
-          test "$("$destination/boxtui" --version)" = "$version"
+          export destination version
+          for startup in -lc -ic; do
+            PATH=/usr/bin:/bin bash "$startup" '
+              set -e
+              test "$(command -v boxtui)" = "$destination/boxtui"
+              test "$(boxtui --version)" = "$version"
+              path_before=$PATH
+              . "$HOME/.config/boxtui/path.sh"
+              test "$PATH" = "$path_before"
+            '
+          done
+          PATH=/usr/bin:/bin bash -lc 'test "$BOXTUI_TEST_PROFILE" = preserved'
+          for startup in .profile .bash_profile .bashrc; do
+            test "$(grep -cF "# boxtui PATH" "$HOME/$startup")" -eq 1
+          done
       - name: Test PowerShell installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -40,12 +60,25 @@ jobs:
           $destination = Join-Path $env:RUNNER_TEMP 'boxtui test'
           & ./install.ps1 -InstallDir $destination
           $installed = Join-Path $destination 'boxtui.exe'
-          $version = (& $installed --version).Trim()
+          if ((Get-Command boxtui).Source -ne $installed) {
+            throw 'The installed command is missing from the current PATH.'
+          }
+          $version = (boxtui --version).Trim()
           if ($LASTEXITCODE -ne 0 -or $version -notmatch '^boxtui ([0-9]+\.[0-9]+\.[0-9]+)$') {
             throw 'Could not determine the installed version.'
           }
           $tag = 'v' + $Matches[1]
           powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ./install.ps1 -Version $tag -InstallDir $destination
-          if ($LASTEXITCODE -ne 0 -or (& $installed --version).Trim() -cne $version) {
+          if ($LASTEXITCODE -ne 0 -or (boxtui --version).Trim() -cne $version) {
             throw 'Windows PowerShell installer failed to replace the executable.'
+          }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          foreach ($path in @($env:Path, $userPath)) {
+            $entries = @($path -split ';' | Where-Object { $_ -eq $destination })
+            if ($entries.Count -ne 1) { throw 'Expected exactly one boxtui PATH entry.' }
+          }
+          $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          $env:Path = "$machinePath;$userPath"
+          if ((boxtui --version).Trim() -cne $version) {
+            throw 'The persisted PATH does not resolve boxtui.'
           }
