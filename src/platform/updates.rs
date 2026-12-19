@@ -15,6 +15,7 @@ use tokio::io::AsyncWriteExt;
 
 const API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const RELEASE_BASE: &str = "https://github.com/SagerNet/sing-box/releases/download/";
+const GITHUB_MIRROR: &str = "https://gh-proxy.com";
 const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 160 * 1024 * 1024;
 const MAX_BINARY: u64 = 160 * 1024 * 1024;
@@ -140,12 +141,12 @@ fn stable_version(version: &str) -> bool {
         })
 }
 
-fn http(proxy: Option<&str>) -> Result<Client> {
+fn http(proxy: Option<&str>, mirror: bool) -> Result<Client> {
     let mut client = Client::builder()
         .user_agent(concat!("boxtui/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
-        .redirect(redirect::Policy::custom(|attempt| {
+        .timeout(Duration::from_secs(if mirror { 120 } else { 180 }))
+        .redirect(redirect::Policy::custom(move |attempt| {
             let trusted = matches!(
                 attempt.url().host_str(),
                 Some(
@@ -154,7 +155,7 @@ fn http(proxy: Option<&str>) -> Result<Client> {
                         | "release-assets.githubusercontent.com"
                         | "objects.githubusercontent.com"
                 )
-            );
+            ) || (mirror && attempt.url().host_str() == Some("gh-proxy.com"));
             if trusted && attempt.url().scheme() == "https" && attempt.previous().len() < 5 {
                 attempt.follow()
             } else {
@@ -178,7 +179,7 @@ async fn fetch(client: &Client, url: Url, limit: usize) -> Result<reqwest::Respo
         .map_err(|error| error.without_url())?;
     ensure!(
         response.status().is_success(),
-        "official release server returned HTTP {}",
+        "release server returned HTTP {}",
         response.status()
     );
     ensure!(
@@ -192,7 +193,7 @@ async fn fetch(client: &Client, url: Url, limit: usize) -> Result<reqwest::Respo
 
 pub async fn latest(proxy: Option<&str>) -> Result<Release> {
     let target = Target::from_platform(std::env::consts::OS, std::env::consts::ARCH)?;
-    let client = http(proxy)?;
+    let client = http(proxy, false)?;
     let mut response = fetch(&client, Url::parse(API)?, MAX_MANIFEST)
         .await
         .context("checking latest official sing-box release")?;
@@ -213,18 +214,73 @@ pub async fn latest(proxy: Option<&str>) -> Result<Release> {
     Release::from_response(manifest, target)
 }
 
-pub async fn install(release: &Release, dir: &Path, proxy: Option<&str>) -> Result<PathBuf> {
+pub async fn install(
+    release: &Release,
+    dir: &Path,
+    proxy: Option<&str>,
+    mirror: bool,
+) -> Result<PathBuf> {
     ensure!(
         stable_version(&release.version),
         "invalid kernel release version"
     );
-    let client = http(proxy)?;
-    let mut response = fetch(&client, release.download.clone(), MAX_ARCHIVE)
-        .await
-        .context("downloading official sing-box archive")?;
+    let client = http(proxy, false)?;
+    let accelerated = mirror
+        .then(|| -> Result<_> { Ok((http(proxy, true)?, mirror_url(&release.download)?)) })
+        .transpose()?;
     tokio::fs::create_dir_all(dir)
         .await
         .context("creating kernel storage directory")?;
+    let archive = download_with_fallback(
+        (&client, release.download.clone()),
+        accelerated
+            .as_ref()
+            .map(|(client, url)| (client, url.clone())),
+        &release.digest,
+        dir,
+    )
+    .await?;
+    let release = release.clone();
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || unpack(&release, &dir, archive)).await?
+}
+
+fn mirror_url(official: &Url) -> Result<Url> {
+    Url::parse(&format!("{GITHUB_MIRROR}/{official}")).context("building acceleration URL")
+}
+
+async fn download_with_fallback(
+    official: (&Client, Url),
+    accelerated: Option<(&Client, Url)>,
+    digest: &str,
+    dir: &Path,
+) -> Result<NamedTempFile> {
+    if let Some((client, url)) = accelerated {
+        match download_verified(client, url, digest, dir).await {
+            Ok(archive) => return Ok(archive),
+            Err(mirror_error) => {
+                return download_verified(official.0, official.1, digest, dir)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "gh-proxy.com failed ({mirror_error:#}); official download also failed"
+                        )
+                    });
+            }
+        }
+    }
+    download_verified(official.0, official.1, digest, dir)
+        .await
+        .context("downloading official sing-box archive")
+}
+
+async fn download_verified(
+    client: &Client,
+    url: Url,
+    digest: &str,
+    dir: &Path,
+) -> Result<NamedTempFile> {
+    let mut response = fetch(client, url, MAX_ARCHIVE).await?;
     let archive = NamedTempFile::new_in(dir).context("creating temporary kernel archive")?;
     let mut file = tokio::fs::File::from_std(archive.reopen()?);
     let mut received = 0;
@@ -241,10 +297,8 @@ pub async fn install(release: &Release, dir: &Path, proxy: Option<&str>) -> Resu
     }
     file.flush().await?;
     drop(file);
-    verify_digest(&release.digest, hasher)?;
-    let release = release.clone();
-    let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || unpack(&release, &dir, archive)).await?
+    verify_digest(digest, hasher)?;
+    Ok(archive)
 }
 
 fn verify_digest(expected: &str, digest: Sha256) -> Result<()> {

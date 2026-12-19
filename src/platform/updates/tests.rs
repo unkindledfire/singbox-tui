@@ -104,3 +104,83 @@ fn rejects_bad_archive_length() {
     assert!(extract_file(&mut Cursor::new(b"abc"), 4, &mut bytes).is_err());
     assert!(extract_file(&mut Cursor::new(b"abc"), 0, &mut bytes).is_err());
 }
+
+#[test]
+fn accelerated_url_wraps_only_the_official_asset_url() {
+    let release = release("linux", "x86_64");
+    let url = mirror_url(&release.download).unwrap();
+    assert_eq!(url.host_str(), Some("gh-proxy.com"));
+    assert_eq!(
+        url.as_str(),
+        format!("{GITHUB_MIRROR}/{}", release.download)
+    );
+}
+
+#[tokio::test]
+async fn accepts_verified_mirror_download_and_falls_back_on_bad_responses() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    let good = "verified release payload";
+    let digest = format!("{:x}", Sha256::digest(good));
+    for (status, body, fallback) in [
+        ("200 OK", good, false),
+        ("502 Bad Gateway", "unavailable", true),
+        ("200 OK", "wrong digest", true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let routes = if fallback {
+                &["/mirror", "/official"][..]
+            } else {
+                &["/mirror"][..]
+            };
+            for route in routes {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut request).await.unwrap();
+                assert!(request.starts_with(&format!("GET {route} ")));
+                loop {
+                    request.clear();
+                    if reader.read_line(&mut request).await.unwrap() == 0 || request == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = if *route == "/mirror" {
+                    (status, body)
+                } else {
+                    ("200 OK", good)
+                };
+                stream.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let client = http(None, false).unwrap();
+        let url = |path| Url::parse(&format!("http://{address}/{path}")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let result = timeout(
+            Duration::from_secs(5),
+            download_with_fallback(
+                (&client, url("official")),
+                Some((&client, url("mirror"))),
+                &digest,
+                directory.path(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read_to_string(result.path()).unwrap(), good);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

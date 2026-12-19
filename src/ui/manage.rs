@@ -340,6 +340,7 @@ impl Management {
             },
             Page::Settings => match code {
                 KeyCode::Char('e') => Command::EditSettings,
+                KeyCode::Char('M') => Command::ToggleGithubMirror,
                 KeyCode::Left => {
                     self.settings_horizontal = self.settings_horizontal.saturating_sub(8);
                     return Action::Continue;
@@ -556,8 +557,16 @@ pub(super) fn draw_rules(frame: &mut Frame<'_>, area: Rect, rules: &[Rule], view
     }
 }
 
-fn settings_lines(data: &Snapshot) -> [String; 9] {
+fn settings_lines(data: &Snapshot) -> [String; 10] {
     [
+        format!(
+            "[M] Download mirror  {}",
+            if data.github_mirror {
+                "gh-proxy.com"
+            } else {
+                "Off"
+            }
+        ),
         format!("Kernel  {}", display_text(&data.kernel)),
         format!("Runtime control port  {}", data.api_port),
         format!(
@@ -762,5 +771,24 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let line = (1..39).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert!(line.contains("Latest official release  v1.0.0"));
+    }
+
+    #[test]
+    fn settings_exposes_the_github_download_mirror() {
+        let mut view = Management::default();
+        assert!(matches!(
+            view.key(Page::Settings, KeyCode::Char('M'), &mut None, 0),
+            Action::Manage(Command::ToggleGithubMirror)
+        ));
+        assert_eq!(
+            settings_lines(&view.snapshot)[0],
+            "[M] Download mirror  Off"
+        );
+
+        view.snapshot.github_mirror = true;
+        assert_eq!(
+            settings_lines(&view.snapshot)[0],
+            "[M] Download mirror  gh-proxy.com"
+        );
     }
 }

@@ -47,6 +47,7 @@ pub struct Preferences {
     pub delay_url: String,
     pub refresh_seconds: u64,
     pub download_proxy: Option<String>,
+    pub github_mirror: bool,
     pub allow_lan: bool,
     pub tun: bool,
     pub tun_stack: String,
@@ -72,6 +73,7 @@ impl Default for Preferences {
             delay_url: "https://www.gstatic.com/generate_204".into(),
             refresh_seconds: 3,
             download_proxy: None,
+            github_mirror: false,
             allow_lan: false,
             tun: false,
             tun_stack: "system".into(),
@@ -408,6 +410,33 @@ mod tests {
             settings.runtime_dir.join("config.json")
         );
         assert!(settings.sing_box.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn github_mirror_defaults_off_and_persists_with_existing_proxy() -> Result<()> {
+        let root = tempdir()?;
+        let dirs = TestDirectories(root.path().to_owned());
+        let settings_file = root.path().join("settings.toml");
+        fs::write(
+            &settings_file,
+            "[preferences]\ndownload_proxy = 'http://127.0.0.1:2080'\n",
+        )?;
+        let mut settings = load_from(
+            Cli::try_parse_from(["boxtui", "--data-dir", "."])?,
+            root.path(),
+            &dirs,
+        )?;
+        assert!(!settings.preferences.github_mirror);
+
+        settings.preferences.github_mirror = true;
+        settings.save_preferences()?;
+        let saved = parse_settings(&fs::read_to_string(settings_file)?)?;
+        assert!(saved.preferences.github_mirror);
+        assert_eq!(
+            saved.preferences.download_proxy.as_deref(),
+            Some("http://127.0.0.1:2080")
+        );
         Ok(())
     }
 

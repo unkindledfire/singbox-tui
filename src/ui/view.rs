@@ -316,7 +316,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
             "←/→ Focus  a Add  e Edit  x Delete  r Refresh  i Import  p Preview  ? Help".into()
         }
         Page::Rules => "a Routing/rule sets  d DNS  n Inbounds  R Refresh  ? Help".into(),
-        Page::Settings => "e Edit settings  u Check release  U Download / update  ? Help".into(),
+        Page::Settings => "M Download mirror  e Edit settings  u Check  U Download  ? Help".into(),
         Page::Dashboard if area.width < 50 => "U Download  ? Help  q Quit".into(),
         Page::Dashboard => "s Start  x Stop  r Restart  v Check  m Mode  ? Help  q Quit".into(),
         Page::Logs if app.logs.searching => format!("/{}  Enter apply  Esc clear", app.logs.query),
@@ -374,7 +374,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, page: Page) {
             "d / i / w / e   Toggle debug / info / warning / error\nSpace           Pause or resume following\n← / →           Scroll horizontally\n/               Search logs\nE               Export visible filter"
         }
         Page::Settings => {
-            "e               Edit settings\nu / U           Check / download sing-box\n← / →           Scroll horizontally"
+            "e               Edit settings\nM               Toggle download mirror\nu / U           Check / download sing-box\n← / →           Scroll horizontally"
         }
     };
     let height = 8 + keys.lines().count() as u16;

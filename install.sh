@@ -4,11 +4,13 @@ set -eu
 release_root=https://github.com/unkindledfire/singbox-tui/releases
 version=
 install_dir=
+use_mirror=0
 
 usage() {
-    printf '%s\n' 'Usage: install.sh [--version vMAJOR.MINOR.PATCH] [--install-dir PATH]' \
+    printf '%s\n' 'Usage: install.sh [--version vMAJOR.MINOR.PATCH] [--install-dir PATH] [--mirror]' \
         'Install boxtui from GitHub Releases and add it to your shell PATH.' \
-        'Defaults: latest stable release, $HOME/.local/bin.'
+        'Defaults: latest stable release, $HOME/.local/bin.' \
+        '--mirror  Try gh-proxy.com for the archive, then fall back to GitHub.'
 }
 
 fail() {
@@ -28,6 +30,7 @@ while [ "$#" -gt 0 ]; do
             install_dir=$2
             shift 2
             ;;
+        --mirror) use_mirror=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
@@ -123,8 +126,6 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-printf 'Downloading %s\n' "$archive"
-download -o "$work/$archive" "$url/$archive"
 download -o "$work/SHA256SUMS" "$url/SHA256SUMS"
 checksum=$(awk -v archive="$archive" '
     $2 == archive || $2 == ("*" archive) {
@@ -136,8 +137,26 @@ checksum=$(awk -v archive="$archive" '
     END { if (count != 1 || digest == "") exit 1; print digest }
 ' "$work/SHA256SUMS") || fail "missing or invalid checksum for $archive"
 
-(cd "$work" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -) ||
-    fail "archive checksum verification failed"
+verify_archive() (
+    cd "$work" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
+)
+
+download_archive() {
+    if [ "$use_mirror" -eq 1 ]; then
+        printf 'Downloading %s via gh-proxy.com\n' "$archive"
+        if download --retry 0 --connect-timeout 8 --max-time 45 \
+            -o "$work/$archive" "https://gh-proxy.com/$url/$archive" && verify_archive; then
+            return
+        fi
+        printf '%s\n' 'Mirror download or checksum failed. Trying GitHub.' >&2
+        : > "$work/$archive"
+    fi
+    printf 'Downloading %s from GitHub\n' "$archive"
+    download -o "$work/$archive" "$url/$archive" || return 1
+    verify_archive || fail "archive checksum verification failed"
+}
+
+download_archive
 
 candidate=$work/boxtui
 tar -xzOf "$work/$archive" -- "$package/boxtui" > "$candidate"

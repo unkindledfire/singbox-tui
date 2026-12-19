@@ -50,6 +50,7 @@ pub enum Command {
     ToggleLan,
     ToggleTun,
     ToggleSystemProxy,
+    ToggleGithubMirror,
     CheckUpdate,
     InstallUpdate,
     Rollback,
@@ -86,6 +87,7 @@ pub struct Snapshot {
     pub system_proxy: bool,
     pub local_nodes: usize,
     pub release: Option<String>,
+    pub github_mirror: bool,
 }
 
 pub struct SubscriptionSummary {
@@ -398,6 +400,19 @@ impl Manager {
                 }
                 "System proxy setting updated".into()
             }
+            Command::ToggleGithubMirror => {
+                let enabled = !self.settings.preferences.github_mirror;
+                self.settings.preferences.github_mirror = enabled;
+                if let Err(error) = self.settings.save_preferences() {
+                    self.settings.preferences.github_mirror = !enabled;
+                    return Err(error.context("Saving GitHub download mirror preference"));
+                }
+                if enabled {
+                    "Enabled gh-proxy.com for sing-box downloads".into()
+                } else {
+                    "Using official GitHub links for sing-box downloads".into()
+                }
+            }
             Command::CheckUpdate => {
                 let release = self.check_kernel_release().await?;
                 format!("Latest stable: {}", release.version)
@@ -411,12 +426,18 @@ impl Manager {
                 {
                     path
                 } else {
-                    self.notice(Ok(format!("Downloading sing-box {}…", release.version)))
-                        .await;
+                    let mirror = self.settings.preferences.github_mirror;
+                    let source = if mirror { " via gh-proxy.com" } else { "" };
+                    self.notice(Ok(format!(
+                        "Downloading sing-box {}{source}…",
+                        release.version
+                    )))
+                    .await;
                     platform::install(
                         &release,
                         &directory,
                         self.settings.preferences.download_proxy.as_deref(),
+                        mirror,
                     )
                     .await?
                 };
@@ -784,6 +805,7 @@ impl Manager {
             system_proxy: self.proxy.enabled(),
             local_nodes: self.store.local_nodes.len(),
             release: self.release.as_ref().map(|release| release.version.clone()),
+            github_mirror: preferences.github_mirror,
         }))
         .await;
     }

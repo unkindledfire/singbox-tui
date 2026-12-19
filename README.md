@@ -14,9 +14,13 @@ boxtui 是一个键盘优先的 sing-box 终端管理工具，支持本机内核
   sh "$installer") && . "$HOME/.config/boxtui/path.sh"
 ```
 
-安装后直接运行 `boxtui`。命令会为当前终端加载 PATH，安装器也会更新 Bash、Zsh 或登录 shell 的启动配置。可用 `--version v1.0.0` 固定版本，或用 `--install-dir PATH` 指定目录。
+安装后直接运行 `boxtui`。命令会为当前终端加载 PATH，安装器也会更新 Bash、Zsh 或登录 shell 的启动配置。可用 `--version v1.0.2` 固定版本，或用 `--install-dir PATH` 指定目录。
+
+发行包下载较慢时，把上述命令中的 `sh "$installer"` 改为 `sh "$installer" --mirror`，通过 [gh-proxy.com](https://gh-proxy.com) 加速下载。版本查询和 SHA-256 校验值仍由官方 GitHub 提供。加速下载失败或校验不通过时，会自动重试官方链接。
 
 在仪表盘按 `u` 查看 sing-box 的最新稳定版，按 `U` 或点击 **Download / update** 下载或更新官方内核。确认后会自动校验发行包和配置，然后启动新版。若新版启动失败，boxtui 会尝试恢复原先运行的内核。
+
+内核下载也支持加速。在设置页按 `M` 开启 **Download mirror**，或在 `settings.toml` 的 `[preferences]` 中设置 `github_mirror = true`。开启后，内核发行包优先从 gh-proxy.com 下载，失败时回退到官方链接。
 
 **从源码构建**
 
@@ -54,6 +58,6 @@ cargo run --locked -- --data-dir ./boxtui-data --config ./config.json --sing-box
 | 规则与模板 | `a` 编辑路由，`d` 编辑 DNS，`n` 编辑入站，`R` 刷新规则 |
 | 连接 | `/` 搜索，`s` 排序，`Space` 暂停，`x` 断开所选，`X` 断开全部 |
 | 日志 | `d/i/w/e` 筛选级别，`/` 搜索，`Space` 暂停滚动，`E` 导出 |
-| 设置 | `e` 编辑，`u` 检查 sing-box 最新版本，`U` 下载或更新 |
+| 设置 | `e` 编辑，`u` 检查 sing-box 最新版本，`U` 下载或更新，`M` 切换下载加速 |
 
 在 Linux 和 WSL2 上，系统代理操作会显示可复制到 shell 的环境变量命令。开启 TUN 前会检查当前进程权限和设备。启用 LAN 会让 Mixed 端口监听所有 IPv4 接口，请在可信网络上使用。
