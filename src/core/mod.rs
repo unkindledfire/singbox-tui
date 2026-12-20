@@ -1,5 +1,7 @@
 mod kernel;
 mod process;
+#[cfg(target_os = "linux")]
+mod state;
 
 use std::{
     future::{Future, pending},
@@ -12,7 +14,7 @@ use std::{
 use anyhow::{Context, Result};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{self, MissedTickBehavior},
@@ -43,11 +45,26 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitMode {
+    Detach,
+    Stop,
+}
+
+pub struct Detached {
+    pub pid: u32,
+    pub ports: Vec<u16>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum KernelState {
     Stopped,
     Starting,
-    Running { pid: u32, since: Instant },
+    Running {
+        pid: u32,
+        since: Instant,
+        attached: bool,
+    },
     Failed,
 }
 
@@ -69,6 +86,7 @@ pub enum Event {
     Version(String),
     State(KernelState),
     Memory(Option<u64>),
+    CheckingConfig(bool),
     Log(LogStream, String),
     Notice(NoticeLevel, String),
 }
@@ -102,11 +120,21 @@ pub async fn run(
     settings: Settings,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
-    mut shutdown: mpsc::Receiver<()>,
+    mut shutdown: mpsc::Receiver<ExitMode>,
     runtime: mpsc::Sender<Option<Endpoint>>,
-) -> Result<()> {
+    ready: oneshot::Sender<Option<Rendered>>,
+) -> Result<Option<Detached>> {
     process::initialize().context("initializing child process cleanup")?;
-    let working_dir = if settings.config_path == settings.runtime_dir.join("config.json") {
+    #[cfg(target_os = "linux")]
+    let _lock = state::RuntimeLock::acquire(&settings.runtime_dir)?;
+    #[cfg(target_os = "linux")]
+    let runtime_dir = fs::canonicalize(&settings.runtime_dir)
+        .await
+        .context("resolving the kernel runtime directory")?;
+    #[cfg(not(target_os = "linux"))]
+    let runtime_dir = settings.runtime_dir.clone();
+    let uses_runtime_config = settings.config_path == settings.runtime_dir.join("config.json");
+    let working_dir = if uses_runtime_config {
         fs::read(settings.runtime_dir.join("config.cwd"))
             .await
             .ok()
@@ -114,25 +142,58 @@ pub async fn run(
     } else {
         None
     };
-    let input = Arc::new(Input {
+    let input = Input {
         executable: settings.sing_box,
-        config: settings.config_path,
-        runtime: settings.runtime_dir,
+        config: if uses_runtime_config {
+            runtime_dir.join("config.json")
+        } else {
+            settings.config_path
+        },
+        runtime: runtime_dir,
         working_dir,
-    });
+    };
     let mut supervisor = Supervisor {
         events,
         running: None,
         runtime,
         last_applied: None,
+        #[cfg(target_os = "linux")]
+        state_dir: Some(input.runtime.clone()),
     };
-
-    tokio::select! {
-        _ = shutdown.recv() => {},
-        () = supervisor.drive(input, &mut commands) => {},
+    #[cfg(target_os = "linux")]
+    let (input, restored) = {
+        let mut input = input;
+        let restored = supervisor
+            .reattach(&mut input, settings.explicit_config)
+            .await?;
+        (input, restored)
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(restored) = &restored {
+        supervisor.last_applied = Some(restored.rendered.clone());
+    }
+    let _ = ready.send(supervisor.last_applied.clone());
+    #[cfg(target_os = "linux")]
+    if let Some(Restored {
+        running, endpoint, ..
+    }) = restored
+    {
+        let endpoint = match endpoint {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                supervisor
+                    .notice(NoticeLevel::Warning, format!("Runtime API: {error}"))
+                    .await;
+                None
+            }
+        };
+        supervisor.set_running(running, endpoint).await;
     }
 
-    supervisor.stop().await
+    let exit = supervisor
+        .drive(Arc::new(input), &mut commands, &mut shutdown)
+        .await;
+    supervisor.finish(exit).await
 }
 
 struct Supervisor {
@@ -140,6 +201,15 @@ struct Supervisor {
     running: Option<Running>,
     runtime: mpsc::Sender<Option<Endpoint>>,
     last_applied: Option<Rendered>,
+    #[cfg(target_os = "linux")]
+    state_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+struct Restored {
+    running: Running,
+    rendered: Rendered,
+    endpoint: Result<Option<Endpoint>>,
 }
 
 #[derive(Clone, Copy)]
@@ -155,7 +225,92 @@ type Preparation = (
 );
 
 impl Supervisor {
-    async fn drive(&mut self, mut input: Arc<Input>, commands: &mut mpsc::Receiver<Command>) {
+    async fn finish(&mut self, mode: ExitMode) -> Result<Option<Detached>> {
+        #[cfg(target_os = "linux")]
+        if mode == ExitMode::Detach
+            && let Some(running) = &mut self.running
+            && let Some(state) = &running.saved
+            && running.process.poll_exit()?.is_none()
+        {
+            return Ok(Some(Detached {
+                pid: state.identity.pid,
+                ports: state.ports.clone(),
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = mode;
+        self.stop().await?;
+        Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reattach(&self, input: &mut Input, explicit_config: bool) -> Result<Option<Restored>> {
+        let Some(directory) = &self.state_dir else {
+            return Ok(None);
+        };
+        let Some(saved) = state::CoreState::load(directory)? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            kernel::is_snapshot(&saved.config, directory),
+            "invalid kernel configuration path in core_state.json"
+        );
+        let Some(process) = saved.identity.open(&saved.executable, &saved.config)? else {
+            state::CoreState::clear(directory)?;
+            KernelLogFiles::for_config(&saved.config).remove();
+            let _ = remove_if_present(&saved.config);
+            return Ok(None);
+        };
+        state::validate_snapshot(&saved.config)?;
+        let mut running = Running::attach(process, saved, &self.events).await?;
+        let rendered = running.config.rendered().await?;
+        let current = input.runtime.join("config.json");
+        if !explicit_config {
+            if !input.config.try_exists()? {
+                write_atomic(&current, &rendered.bytes)?;
+                write_atomic(
+                    &input.runtime.join("config.cwd"),
+                    &serde_json::to_vec(&rendered.working_dir)?,
+                )?;
+                input.config = current;
+                input.working_dir = Some(rendered.working_dir.clone());
+            } else if fs::metadata(&current)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+                && fs::read(&current)
+                    .await
+                    .is_ok_and(|bytes| bytes == rendered.bytes)
+            {
+                input.config = current;
+                input.working_dir = Some(rendered.working_dir.clone());
+            }
+        }
+        if input.executable.is_none() {
+            input.executable = Some(running.config.executable().to_path_buf());
+        }
+        let endpoint = match running.saved.as_ref().and_then(|saved| saved.api.as_ref()) {
+            Some(api) => {
+                Endpoint::from_config(&serde_json::json!({"experimental": {"clash_api": api}}))
+            }
+            None => running.config.endpoint().await,
+        };
+        if running.process.poll_exit()?.is_some() {
+            running.remove_state(directory)?;
+            return Ok(None);
+        }
+        Ok(Some(Restored {
+            running,
+            rendered,
+            endpoint,
+        }))
+    }
+
+    async fn drive(
+        &mut self,
+        mut input: Arc<Input>,
+        commands: &mut mpsc::Receiver<Command>,
+        shutdown: &mut mpsc::Receiver<ExitMode>,
+    ) -> ExitMode {
         let version_query = |input: Arc<Input>| {
             Box::pin(async move { kernel::version(input.executable.as_deref()).await })
         };
@@ -167,6 +322,8 @@ impl Supervisor {
 
         loop {
             tokio::select! {
+                biased;
+                mode = shutdown.recv() => return mode.unwrap_or(ExitMode::Detach),
                 result = &mut version, if version_pending => {
                     version_pending = false;
                     match result {
@@ -177,7 +334,7 @@ impl Supervisor {
                 command = commands.recv() => {
                     match command {
                         Some(Command::Stop) => {
-                            preparation = None;
+                            self.cancel_validation(&mut preparation).await;
                             match self.stop().await {
                                 Ok(()) => {
                                     self.emit(Event::State(KernelState::Stopped)).await;
@@ -187,12 +344,12 @@ impl Supervisor {
                             }
                         }
                         Some(Command::Apply(rendered, response)) => {
-                            preparation = None;
+                            self.cancel_validation(&mut preparation).await;
                             let result = self.apply_config(Arc::make_mut(&mut input), rendered).await;
                             let _ = response.send(result);
                         }
                         Some(Command::Rollback(response)) => {
-                            preparation = None;
+                            self.cancel_validation(&mut preparation).await;
                             let input = Arc::make_mut(&mut input);
                             let result = match previous_config(input).await {
                                 Ok(rendered) => self.apply_config(input, rendered).await,
@@ -201,13 +358,13 @@ impl Supervisor {
                             let _ = response.send(result);
                         }
                         Some(Command::SetExecutable(path)) => {
-                            preparation = None;
+                            self.cancel_validation(&mut preparation).await;
                             Arc::make_mut(&mut input).executable = path;
                             version = version_query(Arc::clone(&input));
                             version_pending = true;
                         }
                         Some(Command::ActivateExecutable { path, config, reply }) => {
-                            preparation = None;
+                            self.cancel_validation(&mut preparation).await;
                             let result = self.activate_executable(Arc::make_mut(&mut input), path, config).await;
                             if result.is_ok() {
                                 version = version_query(Arc::clone(&input));
@@ -220,17 +377,29 @@ impl Supervisor {
                                 let input = Arc::clone(&input);
                                 let future = Box::pin(async move { kernel::validate(&input).await });
                                 preparation = Some((intent, future));
+                                if matches!(intent, Intent::Check) {
+                                    self.emit(Event::CheckingConfig(true)).await;
+                                }
                             }
                         }
-                        None => return,
+                        None => return ExitMode::Detach,
                     }
                 }
                 (intent, result) = validated(&mut preparation) => {
                     preparation = None;
                     self.apply(intent, result, Arc::make_mut(&mut input)).await;
+                    if matches!(intent, Intent::Check) {
+                        self.emit(Event::CheckingConfig(false)).await;
+                    }
                 }
                 _ = pulse.tick(), if self.running.is_some() => self.poll_running().await,
             }
+        }
+    }
+
+    async fn cancel_validation(&self, preparation: &mut Option<Preparation>) {
+        if let Some((Intent::Check, _)) = preparation.take() {
+            self.emit(Event::CheckingConfig(false)).await;
         }
     }
 
@@ -309,9 +478,6 @@ impl Supervisor {
 
         let result = async {
             self.launch(prepared, endpoint).await?;
-            if let Some(running) = &mut self.running {
-                confirm_running(running).await?;
-            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -350,11 +516,10 @@ impl Supervisor {
     }
 
     async fn launch(&mut self, prepared: Prepared, endpoint: Option<Endpoint>) -> Result<()> {
-        let running = Running::start(prepared, &self.events).await?;
-        let state = running.state();
-        self.running = Some(running);
-        let _ = self.runtime.send(endpoint).await;
-        self.emit(Event::State(state)).await;
+        let mut running = Running::start(prepared, &self.events).await?;
+        confirm_running(&mut running).await?;
+        self.register(&mut running).await?;
+        self.set_running(running, endpoint).await;
         Ok(())
     }
 
@@ -410,7 +575,7 @@ impl Supervisor {
             if config.is_some() {
                 self.save_config(input, &rendered)?;
             }
-            self.publish_running(running).await;
+            self.publish_running(running).await?;
             Ok::<(), anyhow::Error>(())
         }
         .await;
@@ -419,7 +584,7 @@ impl Supervisor {
                 let restored = async {
                     let mut running = Running::start(previous, &self.events).await?;
                     confirm_running(&mut running).await?;
-                    self.publish_running(running).await;
+                    self.publish_running(running).await?;
                     Ok::<(), anyhow::Error>(())
                 }
                 .await;
@@ -441,12 +606,28 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn publish_running(&mut self, running: Running) {
+    async fn publish_running(&mut self, mut running: Running) -> Result<()> {
         let endpoint = running.config.endpoint().await.unwrap_or(None);
+        self.register(&mut running).await?;
+        self.set_running(running, endpoint).await;
+        Ok(())
+    }
+
+    async fn set_running(&mut self, running: Running, endpoint: Option<Endpoint>) {
         let state = running.state();
         self.running = Some(running);
         let _ = self.runtime.send(endpoint).await;
         self.emit(Event::State(state)).await;
+    }
+
+    async fn register(&self, running: &mut Running) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(directory) = &self.state_dir {
+            running.save_state(directory).await?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = running;
+        Ok(())
     }
 
     async fn apply_config(&mut self, input: &mut Input, rendered: Rendered) -> Result<()> {
@@ -511,15 +692,16 @@ impl Supervisor {
             running.config.write_for_reload(&rendered.bytes)?;
             running.process.reload()?;
             confirm_running(running).await?;
+            #[cfg(target_os = "linux")]
+            if let Some(directory) = &self.state_dir {
+                running.save_state(directory).await?;
+            }
             let _ = self.runtime.send(endpoint).await;
             return Ok(());
         }
 
         self.stop().await?;
         self.launch(prepared, endpoint).await?;
-        if let Some(running) = &mut self.running {
-            confirm_running(running).await?;
-        }
         Ok(())
     }
 
@@ -545,6 +727,13 @@ impl Supervisor {
             Ok(Some(status)) => {
                 let _ = self.runtime.send(None).await;
                 if let Some(mut running) = self.running.take() {
+                    #[cfg(target_os = "linux")]
+                    if let Some(directory) = &self.state_dir
+                        && let Err(error) = running.remove_state(directory)
+                    {
+                        self.notice(NoticeLevel::Warning, format!("{error:#}"))
+                            .await;
+                    }
                     running.logs.finish().await;
                 }
                 self.fail(anyhow::anyhow!("sing-box exited ({status})"))
@@ -567,7 +756,14 @@ impl Supervisor {
             return Ok(None);
         };
         let _ = self.runtime.send(None).await;
-        running.process.stop().await.context("stopping sing-box")?;
+        if let Err(error) = running.process.stop().await {
+            self.running = Some(running);
+            return Err(error).context("stopping sing-box");
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(directory) = &self.state_dir {
+            running.remove_state(directory)?;
+        }
         running.logs.finish().await;
         Ok(Some(running.config))
     }
@@ -632,60 +828,435 @@ async fn validated(preparation: &mut Option<Preparation>) -> (Intent, Result<Val
 }
 
 struct Running {
-    process: Process,
+    process: RunningProcess,
     config: Prepared,
-    logs: LogReaders,
+    logs: KernelLogs,
     next_memory: Instant,
     since: Instant,
+    #[cfg(target_os = "linux")]
+    saved: Option<state::CoreState>,
+    #[cfg(target_os = "linux")]
+    attached: bool,
     #[cfg(unix)]
     credentials: Arc<std::sync::RwLock<Vec<String>>>,
+}
+
+enum RunningProcess {
+    Child(Process),
+    #[cfg(target_os = "linux")]
+    Attached(state::VerifiedProcess),
+}
+
+enum KernelExit {
+    Child(std::process::ExitStatus),
+    #[cfg(target_os = "linux")]
+    Attached,
+}
+
+impl std::fmt::Display for KernelExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Child(status) => status.fmt(formatter),
+            #[cfg(target_os = "linux")]
+            Self::Attached => formatter.write_str("exit status unavailable"),
+        }
+    }
+}
+
+impl RunningProcess {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Child(process) => process.id(),
+            #[cfg(target_os = "linux")]
+            Self::Attached(process) => process.id(),
+        }
+    }
+
+    fn resident_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Child(process) => process.resident_bytes(),
+            #[cfg(target_os = "linux")]
+            Self::Attached(process) => process.resident_bytes(),
+        }
+    }
+
+    fn poll_exit(&mut self) -> std::io::Result<Option<KernelExit>> {
+        match self {
+            Self::Child(process) => Ok(process.poll_exit()?.map(KernelExit::Child)),
+            #[cfg(target_os = "linux")]
+            Self::Attached(process) => Ok((!process.alive()?).then_some(KernelExit::Attached)),
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<KernelExit> {
+        match self {
+            Self::Child(process) => Ok(KernelExit::Child(process.wait().await?)),
+            #[cfg(target_os = "linux")]
+            Self::Attached(_) => loop {
+                if let Some(status) = self.poll_exit()? {
+                    return Ok(status);
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            },
+        }
+    }
+
+    async fn stop(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Child(process) => process.stop().await,
+            #[cfg(target_os = "linux")]
+            Self::Attached(process) => {
+                signal_if_alive(process, libc::SIGTERM)?;
+                if let Ok(result) = time::timeout(Duration::from_secs(2), self.wait()).await {
+                    return result.map(|_| ());
+                }
+                let Self::Attached(process) = self else {
+                    unreachable!()
+                };
+                signal_if_alive(process, libc::SIGKILL)?;
+                time::timeout(Duration::from_secs(2), self.wait())
+                    .await?
+                    .map(|_| ())
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn reload(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Child(process) => process.reload(),
+            #[cfg(target_os = "linux")]
+            Self::Attached(process) => process.signal(libc::SIGHUP),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn signal_if_alive(process: &state::VerifiedProcess, signal: i32) -> std::io::Result<()> {
+    match process.signal(signal) {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(target_os = "linux")]
+fn runtime_details(bytes: &[u8]) -> (Option<serde_json::Value>, Vec<u16>) {
+    let Some(config) = kernel::read_native_json(bytes) else {
+        return (None, Vec::new());
+    };
+    let api = config.pointer("/experimental/clash_api").and_then(|api| {
+        let controller = api.get("external_controller")?.as_str()?;
+        let mut saved = serde_json::json!({"external_controller": controller});
+        if let Some(secret) = api.get("secret").and_then(serde_json::Value::as_str) {
+            saved["secret"] = secret.into();
+        }
+        Some(saved)
+    });
+    let mut ports: Vec<_> = config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|inbound| u16::try_from(inbound["listen_port"].as_u64()?).ok())
+        .filter(|port| *port != 0)
+        .collect();
+    if let Some(port) = api
+        .as_ref()
+        .and_then(|api| api["external_controller"].as_str())
+        .and_then(|controller| controller.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse().ok())
+        .filter(|port| *port != 0)
+    {
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    (api, ports)
+}
+
+#[cfg(target_os = "linux")]
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct KernelLogFiles {
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl KernelLogFiles {
+    fn for_config(config: &Path) -> Self {
+        Self {
+            stdout: config.with_extension("stdout.log"),
+            stderr: config.with_extension("stderr.log"),
+        }
+    }
+
+    fn create(&self) -> Result<(std::fs::File, std::fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let open = |path| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)
+        };
+        let stdout = open(&self.stdout).context("opening kernel stdout log")?;
+        match open(&self.stderr) {
+            Ok(stderr) => Ok((stdout, stderr)),
+            Err(error) => {
+                let _ = remove_if_present(&self.stdout);
+                Err(error).context("opening kernel stderr log")
+            }
+        }
+    }
+
+    fn remove(&self) {
+        let _ = remove_if_present(&self.stdout);
+        let _ = remove_if_present(&self.stderr);
+    }
+
+    fn follow(
+        self,
+        events: &mpsc::Sender<Event>,
+        credentials: &Arc<std::sync::RwLock<Vec<String>>>,
+    ) -> KernelLogs {
+        let spawn = |path, source| {
+            tokio::spawn(follow_log(
+                path,
+                source,
+                events.clone(),
+                credentials.clone(),
+            ))
+        };
+        KernelLogs {
+            stdout: spawn(self.stdout.clone(), LogStream::Stdout),
+            stderr: spawn(self.stderr.clone(), LogStream::Stderr),
+            files: self,
+            cleanup: true,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn follow_log(
+    path: PathBuf,
+    source: LogStream,
+    events: mpsc::Sender<Event>,
+    credentials: Arc<std::sync::RwLock<Vec<String>>>,
+) {
+    use tokio::io::AsyncSeekExt;
+
+    let result = async {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("expected a regular kernel log file"));
+        }
+        let length = metadata.len();
+        file.seek(std::io::SeekFrom::Start(length.saturating_sub(64 * 1024)))
+            .await?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if (&mut reader)
+                .take(8192)
+                .read_until(b'\n', &mut line)
+                .await?
+                == 0
+            {
+                time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = kernel::redact(
+                text.trim_end_matches(['\r', '\n']),
+                &credentials
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if events.send(Event::Log(source, text)).await.is_err() {
+                return Ok::<_, std::io::Error>(());
+            }
+        }
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = events
+            .send(Event::Notice(
+                NoticeLevel::Warning,
+                format!("reading sing-box {source:?}: {error}"),
+            ))
+            .await;
+    }
 }
 
 impl Running {
     async fn start(config: Prepared, events: &mpsc::Sender<Event>) -> Result<Self> {
         let credentials = Arc::new(std::sync::RwLock::new(config.log_credentials().await));
-        let mut process = config.start()?;
-        let (stdout, stderr) = process.pipes().context("opening sing-box log streams")?;
-        let logs = LogReaders {
-            stdout: tokio::spawn(stream_logs(
-                stdout,
-                LogStream::Stdout,
-                events.clone(),
-                Arc::clone(&credentials),
-            )),
-            stderr: tokio::spawn(stream_logs(
-                stderr,
-                LogStream::Stderr,
-                events.clone(),
-                Arc::clone(&credentials),
-            )),
+        #[cfg(target_os = "linux")]
+        let (process, logs) = {
+            let files = KernelLogFiles::for_config(config.path());
+            let (stdout, stderr) = files.create()?;
+            let process = match config.start(stdout, stderr) {
+                Ok(process) => process,
+                Err(error) => {
+                    files.remove();
+                    return Err(error);
+                }
+            };
+            let logs = files.follow(events, &credentials);
+            (process, logs)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (process, logs) = {
+            let mut process = config.start()?;
+            let (stdout, stderr) = process.pipes().context("opening sing-box log streams")?;
+            let logs = KernelLogs {
+                stdout: tokio::spawn(stream_logs(
+                    stdout,
+                    LogStream::Stdout,
+                    events.clone(),
+                    Arc::clone(&credentials),
+                )),
+                stderr: tokio::spawn(stream_logs(
+                    stderr,
+                    LogStream::Stderr,
+                    events.clone(),
+                    Arc::clone(&credentials),
+                )),
+            };
+            (process, logs)
         };
         Ok(Self {
-            process,
+            process: RunningProcess::Child(process),
             config,
             logs,
             next_memory: Instant::now(),
             since: Instant::now(),
+            #[cfg(target_os = "linux")]
+            saved: None,
+            #[cfg(target_os = "linux")]
+            attached: false,
             #[cfg(unix)]
             credentials,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn attach(
+        process: state::VerifiedProcess,
+        saved: state::CoreState,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Self> {
+        let config = Prepared::attach(
+            saved.executable.clone(),
+            saved.working_dir.clone(),
+            saved.config.clone(),
+        )?;
+        let credentials = Arc::new(std::sync::RwLock::new(config.log_credentials().await));
+        let seconds = unix_seconds().saturating_sub(saved.started_at);
+        let mut logs = KernelLogFiles::for_config(config.path()).follow(events, &credentials);
+        logs.cleanup = false;
+        let now = Instant::now();
+        Ok(Self {
+            process: RunningProcess::Attached(process),
+            config,
+            logs,
+            next_memory: now,
+            since: now.checked_sub(Duration::from_secs(seconds)).unwrap_or(now),
+            saved: Some(saved),
+            attached: true,
+            credentials,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn save_state(&mut self, directory: &Path) -> Result<()> {
+        let (api, ports) = runtime_details(&self.config.rendered().await?.bytes);
+        let saved = if let Some(saved) = &mut self.saved {
+            saved.api = api;
+            saved.ports = ports;
+            saved
+        } else {
+            let executable = self.config.executable().to_path_buf();
+            let config = self.config.path().to_path_buf();
+            let identity = state::Identity::capture(self.process.id(), &executable, &config)?;
+            self.saved.insert(state::CoreState {
+                identity,
+                executable,
+                config,
+                working_dir: self.config.working_dir().to_path_buf(),
+                started_at: unix_seconds().saturating_sub(self.since.elapsed().as_secs()),
+                api,
+                ports,
+            })
+        };
+        saved.save(directory)?;
+        self.config.preserve(true);
+        self.logs.cleanup = false;
+        if let RunningProcess::Child(process) = &mut self.process {
+            process.preserve_on_drop();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_state(&mut self, directory: &Path) -> Result<()> {
+        if self.saved.take().is_some() {
+            state::CoreState::clear(directory)?;
+            self.config.preserve(false);
+            self.logs.cleanup = true;
+        }
+        Ok(())
     }
 
     fn state(&self) -> KernelState {
         KernelState::Running {
             pid: self.process.id(),
             since: self.since,
+            #[cfg(target_os = "linux")]
+            attached: self.attached,
+            #[cfg(not(target_os = "linux"))]
+            attached: false,
         }
     }
 }
 
-struct LogReaders {
+struct KernelLogs {
     stdout: JoinHandle<()>,
     stderr: JoinHandle<()>,
+    #[cfg(target_os = "linux")]
+    files: KernelLogFiles,
+    #[cfg(target_os = "linux")]
+    cleanup: bool,
 }
 
-impl LogReaders {
+impl KernelLogs {
     async fn finish(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            // Readers follow regular files, so they are cancelled when this guard is dropped.
+            time::sleep(Duration::from_millis(120)).await;
+        }
+        #[cfg(not(target_os = "linux"))]
         let _ = time::timeout(Duration::from_millis(500), async {
             let _ = tokio::join!(&mut self.stdout, &mut self.stderr);
         })
@@ -693,15 +1264,20 @@ impl LogReaders {
     }
 }
 
-impl Drop for LogReaders {
+impl Drop for KernelLogs {
     fn drop(&mut self) {
         self.stdout.abort();
         self.stderr.abort();
+        #[cfg(target_os = "linux")]
+        if self.cleanup {
+            self.files.remove();
+        }
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn stream_logs(
-    pipe: impl AsyncRead + Unpin,
+    pipe: impl tokio::io::AsyncRead + Unpin,
     source: LogStream,
     events: mpsc::Sender<Event>,
     credentials: Arc<std::sync::RwLock<Vec<String>>>,
@@ -759,6 +1335,223 @@ mod update_tests {
     }
 
     #[tokio::test]
+    async fn check_activity_ends_on_success_failure_and_cancellation() {
+        process::initialize().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let config = dir.join("config.json");
+        fs::write(&config, "{}").unwrap();
+        let check = dir.join("sing-box");
+        fs::write(&check, "#!/bin/sh\ncase \"$1\" in\n check) exit 0 ;;\n version) echo 'sing-box version 1.14.10' ;;\nesac\n").unwrap();
+        fs::set_permissions(&check, fs::Permissions::from_mode(0o700)).unwrap();
+        let (commands, mut requests) = mpsc::channel(8);
+        let (shutdown, mut exiting) = mpsc::channel(1);
+        let (events, mut activity) = mpsc::channel(32);
+        let (runtime, _lifecycle) = mpsc::channel(1);
+        let mut supervisor = Supervisor {
+            events,
+            runtime,
+            running: None,
+            last_applied: None,
+            #[cfg(target_os = "linux")]
+            state_dir: None,
+        };
+        let input = Arc::new(Input {
+            executable: Some(check),
+            config,
+            runtime: dir.to_owned(),
+            working_dir: None,
+        });
+        let worker = async move { supervisor.drive(input, &mut requests, &mut exiting).await };
+        let check = async {
+            for (replacement, expected) in [
+                (None, Some("passed")),
+                (Some(executable(dir, "fails", 1, "exit 0")), Some("failed")),
+                (Some(executable(dir, "cancel", 0, "exit 0")), None),
+            ] {
+                if let Some(path) = replacement {
+                    if expected.is_none() {
+                        fs::write(&path, "#!/bin/sh\n[ \"$1\" != check ] || exec sleep 30\n")
+                            .unwrap();
+                    }
+                    commands
+                        .send(Command::SetExecutable(Some(path)))
+                        .await
+                        .unwrap();
+                }
+                commands.send(Command::Check).await.unwrap();
+                while !matches!(activity.recv().await.unwrap(), Event::CheckingConfig(true)) {}
+                if expected.is_none() {
+                    commands.send(Command::Stop).await.unwrap();
+                }
+                let mut result_seen = false;
+                loop {
+                    match activity.recv().await.unwrap() {
+                        Event::CheckingConfig(false) => break,
+                        Event::Notice(_, message) => {
+                            result_seen |= expected.is_some_and(|label| message.contains(label));
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(result_seen, expected.is_some());
+            }
+            shutdown.send(ExitMode::Stop).await.unwrap();
+        };
+        time::timeout(Duration::from_secs(5), async {
+            tokio::join!(worker, check)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_supervisor(directory: &Path) -> Supervisor {
+        let (events, _) = mpsc::channel(32);
+        let (runtime, _) = mpsc::channel(16);
+        Supervisor {
+            events,
+            running: None,
+            runtime,
+            last_applied: None,
+            state_dir: Some(directory.to_path_buf()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_managed(directory: &Path) -> (Supervisor, Input) {
+        process::initialize().unwrap();
+        let path = executable(directory, "sing-box", 0, "while :; do sleep 0.05; done");
+        let mut input = Input {
+            executable: None,
+            config: directory.join("config.json"),
+            runtime: directory.to_path_buf(),
+            working_dir: None,
+        };
+        let mut supervisor = new_supervisor(directory);
+        supervisor
+            .activate_executable(
+                &mut input,
+                path,
+                Some(Rendered {
+                    bytes: br#"{
+                        // Native input can include comments.
+                        "experimental":{"clash_api":{"external_controller":"[::1]:9090","secret":"test-secret",}},
+                    }"#.to_vec(),
+                    working_dir: directory.to_path_buf(),
+                }),
+            )
+            .await
+            .unwrap();
+        (supervisor, input)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detach_keeps_the_kernel_and_stop_after_reattach_clears_its_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(directory.path()).unwrap();
+        let (mut supervisor, mut input) = start_managed(&dir).await;
+        let detached = supervisor.finish(ExitMode::Detach).await.unwrap().unwrap();
+        let saved = state::CoreState::load(&dir).unwrap().unwrap();
+
+        // Retain the original child handle so the test can reap it after stopping via pidfd.
+        let mut child = supervisor.running.take().unwrap().process;
+        let mut reopened = new_supervisor(&dir);
+        let restored = reopened.reattach(&mut input, false).await;
+        let outcome = match restored {
+            Ok(Some(restored)) => {
+                let state = restored.running.state();
+                let endpoint = restored.endpoint.unwrap();
+                reopened
+                    .set_running(restored.running, endpoint.clone())
+                    .await;
+                Some((state, endpoint, reopened.finish(ExitMode::Stop).await))
+            }
+            _ => None,
+        };
+        child.stop().await.unwrap();
+
+        let (kernel, endpoint, stopped) = outcome.expect("reattach to the existing kernel");
+        assert!(
+            matches!(kernel, KernelState::Running { pid, attached: true, .. } if pid == detached.pid)
+        );
+        assert_eq!(detached.pid, saved.identity.pid);
+        assert_eq!(detached.ports, [9090]);
+        assert!(endpoint.is_some());
+        assert!(stopped.unwrap().is_none());
+        assert!(state::CoreState::load(&dir).unwrap().is_none());
+        assert!(!saved.config.exists());
+        assert!(input.config.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reattach_removes_stale_snapshot_without_touching_the_current_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(directory.path()).unwrap();
+        let (mut supervisor, mut input) = start_managed(&dir).await;
+        let saved = state::CoreState::load(&dir).unwrap().unwrap();
+        let logs = KernelLogFiles::for_config(&saved.config);
+        supervisor
+            .running
+            .as_mut()
+            .unwrap()
+            .process
+            .stop()
+            .await
+            .unwrap();
+        drop(supervisor);
+        assert!(saved.config.exists());
+        assert!(logs.stdout.exists());
+        assert!(logs.stderr.exists());
+
+        let reopened = new_supervisor(&dir);
+        assert!(
+            reopened
+                .reattach(&mut input, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state::CoreState::load(&dir).unwrap().is_none());
+        assert!(!saved.config.exists());
+        assert!(!logs.stdout.exists());
+        assert!(!logs.stderr.exists());
+        assert!(input.config.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unwinding_the_supervisor_preserves_a_managed_kernel() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(directory.path()).unwrap();
+        let (supervisor, mut input) = start_managed(&dir).await;
+        let pid = supervisor.running.as_ref().unwrap().process.id();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _supervisor = supervisor;
+            panic!("test panic while the kernel is running");
+        }));
+        let mut reopened = new_supervisor(&dir);
+        let became_attached =
+            if let Some(restored) = reopened.reattach(&mut input, false).await.unwrap() {
+                reopened.running = Some(restored.running);
+                reopened.finish(ExitMode::Stop).await.unwrap();
+                true
+            } else {
+                false
+            };
+
+        // Reap the test's child after its pidfd has observed exit.
+        let pid = i32::try_from(pid).unwrap();
+        // SAFETY: pid is our own child, and waitpid may discard its exit status.
+        let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(reaped, pid);
+        assert!(unwound.is_err());
+        assert!(became_attached);
+    }
+
+    #[tokio::test]
     async fn kernel_update_checks_before_cutover_and_restores_on_startup_failure() {
         process::initialize().unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -779,6 +1572,8 @@ mod update_tests {
             running: None,
             runtime,
             last_applied: None,
+            #[cfg(target_os = "linux")]
+            state_dir: None,
         };
         supervisor
             .activate_executable(

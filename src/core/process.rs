@@ -14,7 +14,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 trait ProcessTree: Sized {
     fn initialize() -> io::Result<()>;
-    fn spawn(command: &mut Command) -> io::Result<(Child, Self)>;
+    fn spawn(command: &mut Command, detached: bool) -> io::Result<(Child, Self)>;
     fn poll_exit(&self, child: &mut Child) -> io::Result<Option<ExitStatus>>;
     fn request_stop(&self, child: &Child) -> io::Result<()>;
     fn kill(&self, child: &Child) -> io::Result<()>;
@@ -30,6 +30,8 @@ pub struct Process {
     child: Child,
     tree: platform::NativeTree,
     status: Option<ExitStatus>,
+    #[cfg(target_os = "linux")]
+    preserve: bool,
 }
 
 impl Process {
@@ -38,12 +40,33 @@ impl Process {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (child, tree) = platform::NativeTree::spawn(command)?;
+        Self::spawn_with_session(command, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn background(
+        command: &mut Command,
+        stdout: std::fs::File,
+        stderr: std::fs::File,
+    ) -> io::Result<Self> {
+        command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        Self::spawn_with_session(command, true)
+    }
+
+    fn spawn_with_session(command: &mut Command, detached: bool) -> io::Result<Self> {
+        let (child, tree) = platform::NativeTree::spawn(command, detached)?;
         Ok(Self {
             child,
             tree,
             status: None,
+            #[cfg(target_os = "linux")]
+            preserve: false,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn preserve_on_drop(&mut self) {
+        self.preserve = true;
     }
 
     pub fn pipes(&mut self) -> io::Result<(ChildStdout, ChildStderr)> {
@@ -119,6 +142,10 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.preserve {
+            return;
+        }
         let _ = self.terminate();
     }
 }
@@ -155,8 +182,22 @@ mod platform {
             Ok(())
         }
 
-        fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
-            Ok((command.process_group(0).spawn()?, Self))
+        fn spawn(command: &mut Command, detached: bool) -> io::Result<(Child, Self)> {
+            if detached {
+                // setsid is async-signal-safe and creates a group with the child PID as its ID.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                }
+            } else {
+                command.process_group(0);
+            }
+            Ok((command.spawn()?, Self))
         }
 
         fn poll_exit(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
@@ -336,7 +377,7 @@ mod platform {
             Ok(())
         }
 
-        fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        fn spawn(command: &mut Command, _detached: bool) -> io::Result<(Child, Self)> {
             let tree = Self::new()?;
             let mut child = command
                 .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)

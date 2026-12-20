@@ -13,7 +13,7 @@ use super::{
     manage::Management,
     runtime::{Runtime, normalized_level},
 };
-use crate::core::{Command, Event, KernelState, LogStream, NoticeLevel};
+use crate::core::{Command, Event, ExitMode, KernelState, LogStream, NoticeLevel};
 use crate::{clash_api, management};
 
 const LOG_CAPACITY: usize = 1_000;
@@ -53,7 +53,7 @@ pub(super) enum Action {
     Runtime(clash_api::Command),
     Confirm(&'static str, clash_api::Command),
     Manage(management::Command),
-    Quit,
+    Quit(ExitMode),
 }
 
 #[derive(Clone)]
@@ -95,6 +95,8 @@ pub(super) struct App {
     pub(super) state: KernelState,
     pub(super) version: Option<String>,
     pub(super) memory: Option<u64>,
+    pub(super) checking_config: bool,
+    pub(super) pending_import_focus: Option<String>,
     pub(super) page: Page,
     pub(super) logs: Logs,
     pub(super) runtime: Runtime,
@@ -112,6 +114,8 @@ impl App {
             state: KernelState::Stopped,
             version: None,
             memory: None,
+            checking_config: false,
+            pending_import_focus: None,
             page: Page::Dashboard,
             logs: Logs::default(),
             runtime: Runtime::default(),
@@ -131,6 +135,24 @@ impl App {
         }
     }
 
+    pub(super) fn management_event(&mut self, event: management::Event) {
+        if let management::Event::SubscriptionImported { name, .. } = &event
+            && self.pending_import_focus.as_ref() == Some(name)
+        {
+            self.pending_import_focus = None;
+            if self.page == Page::Profiles
+                && self.management.modal.is_none()
+                && self.confirm.is_none()
+                && !self.help
+            {
+                self.management.select_subscription(name);
+            }
+        }
+        if let Some((level, text)) = self.management.event(event) {
+            self.notify(level, text);
+        }
+    }
+
     pub(super) fn event(&mut self, event: Event) {
         match event {
             Event::Version(version) => self.version = Some(display_text(&version)),
@@ -139,6 +161,7 @@ impl App {
                 self.memory = None;
             }
             Event::Memory(bytes) => self.memory = bytes,
+            Event::CheckingConfig(checking) => self.checking_config = checking,
             Event::Log(stream, text) => self.logs.push(stream, &text),
             Event::Notice(level, message) => self.notify(level, message),
         }
@@ -170,11 +193,20 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::Continue;
         }
+        if self.pending_import_focus.is_some()
+            && self.page == Page::Profiles
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            // A new interaction takes precedence over an eventual import result.
+            self.pending_import_focus = None;
+        }
         if key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !self.management.input_modal_open()
         {
-            return Action::Quit;
+            return Action::Quit(ExitMode::Stop);
         }
         if let Some(action) = self.management.modal_key(key) {
             return action;
@@ -188,7 +220,8 @@ impl App {
         }
         if self.help {
             match key.code {
-                KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Char('q') => return Action::Quit(ExitMode::Detach),
+                KeyCode::Char('Q') => return Action::Quit(ExitMode::Stop),
                 KeyCode::Esc | KeyCode::Char('?') => self.help = false,
                 _ => (),
             }
@@ -215,7 +248,8 @@ impl App {
             return Action::Continue;
         }
         match key.code {
-            KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('q') => return Action::Quit(ExitMode::Detach),
+            KeyCode::Char('Q') => return Action::Quit(ExitMode::Stop),
             KeyCode::Char('s') if !matches!(self.page, Page::Proxies | Page::Connections) => {
                 return Action::Send(Command::Start);
             }
@@ -258,7 +292,7 @@ impl App {
     }
 
     fn kernel_update(&mut self, download: bool) -> Action {
-        if self.management.busy {
+        if self.management.busy.is_some() {
             self.notify(
                 NoticeLevel::Warning,
                 "Another management operation is in progress".into(),
@@ -285,6 +319,7 @@ impl App {
                 let position = Position::new(mouse.column, mouse.row);
                 if let Some((_, hit)) = self.hits.0.iter().find(|(area, _)| area.contains(position))
                 {
+                    self.pending_import_focus = None;
                     return match hit.clone() {
                         Hit::Page(page) => {
                             self.page = page;
@@ -556,9 +591,16 @@ mod tests {
     fn subscription_input_takes_priority_over_global_shortcuts() {
         let mut app = App::new(PathBuf::new());
         app.page = Page::Profiles;
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let key = |code| {
+            let modifiers = if code == KeyCode::Char('Q') {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            KeyEvent::new(code, modifiers)
+        };
         app.key(key(KeyCode::Char('a')));
-        let name = "q10jk?srv";
+        let name = "qQ10jk?srv";
         for ch in name.chars() {
             assert!(matches!(app.key(key(KeyCode::Char(ch))), Action::Continue));
         }
@@ -570,7 +612,7 @@ mod tests {
         assert!(!app.help);
         assert!(matches!(app.key(key(KeyCode::Enter)), Action::Continue));
 
-        let url = "https://example.test/q10jk?query=srv";
+        let url = "https://example.test/qQ10jk?query=srv";
         for ch in url.chars() {
             assert!(matches!(app.key(key(KeyCode::Char(ch))), Action::Continue));
         }
@@ -581,7 +623,28 @@ mod tests {
             Action::Manage(management::Command::ImportSubscription {name: submitted, url: target})
                 if submitted == name && target == url
         ));
-        assert!(matches!(app.key(key(KeyCode::Char('q'))), Action::Quit));
+    }
+
+    #[test]
+    fn exit_keys_choose_detach_or_stop_on_a_page_and_in_help() {
+        for help in [false, true] {
+            let mut app = App::new(PathBuf::new());
+            app.help = help;
+            let detach = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+            let stop = KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT);
+            let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+            assert!(matches!(app.key(detach), Action::Quit(ExitMode::Detach)));
+            assert!(matches!(app.key(stop), Action::Quit(ExitMode::Stop)));
+            assert!(matches!(app.key(interrupt), Action::Quit(ExitMode::Stop)));
+            assert!(matches!(
+                app.key(KeyEvent {
+                    kind: KeyEventKind::Release,
+                    ..stop
+                }),
+                Action::Continue
+            ));
+        }
     }
 
     #[test]

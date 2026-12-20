@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::FutureExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+use core::ExitMode;
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
@@ -36,12 +38,12 @@ async fn run(settings: config::Settings) -> Result<()> {
     let (commands, command_rx) = mpsc::channel(16);
     let (events, event_rx) = mpsc::channel(256);
     let (shutdown, shutdown_rx) = mpsc::channel(1);
+    let (panics, mut panic_rx) = mpsc::channel(1);
 
-    // The hook requests cleanup while unwinding is still in progress.
-    let panic_shutdown = shutdown.clone();
+    // Wake the main loop so it restores the terminal and detaches the registered kernel.
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let _ = panic_shutdown.try_send(());
+        let _ = panics.try_send(());
         default_hook(info);
     }));
 
@@ -64,25 +66,39 @@ async fn run(settings: config::Settings) -> Result<()> {
         runtime_events,
         options,
     ));
-    let mut manager = tokio::spawn(management::run(
-        settings.clone(),
-        management_rx,
-        commands.clone(),
-        runtime_commands,
-        management_events,
-    ));
+    let (ready, attached) = oneshot::channel();
+    let manager_settings = settings.clone();
     let mut worker = tokio::spawn(core::run(
         settings,
         command_rx,
         events,
         shutdown_rx,
         lifecycle,
+        ready,
+    ));
+    let attached = match attached.await {
+        Ok(attached) => attached,
+        Err(_) => {
+            return worker
+                .await
+                .context("kernel supervisor failed")?
+                .map(|_| ());
+        }
+    };
+    let mut manager = tokio::spawn(management::run(
+        manager_settings,
+        management_rx,
+        commands.clone(),
+        runtime_commands,
+        management_events,
+        attached,
     ));
     let mut event_rx = event_rx;
     let mut worker_result = None;
     let mut ui_result = None;
     let mut manager_joined = false;
     let mut controller_joined = false;
+    let mut exit_mode = ExitMode::Detach;
     loop {
         let mut output = match ui::Output::start() {
             Ok(output) => output,
@@ -93,7 +109,11 @@ async fn run(settings: config::Settings) -> Result<()> {
         };
         let outcome = tokio::select! {
             result = AssertUnwindSafe(ui::run(&commands, &mut event_rx, config_path.clone(), &mut output, &mut services)).catch_unwind() => Some(result),
-            () = signals.wait() => None,
+            mode = signals.wait() => {
+                exit_mode = mode;
+                None
+            },
+            _ = panic_rx.recv() => Some(Ok(Err(anyhow::anyhow!("a boxtui task panicked")))),
             result = &mut worker => {
                 worker_result = Some(result);
                 None
@@ -108,14 +128,21 @@ async fn run(settings: config::Settings) -> Result<()> {
             },
         };
         match outcome {
-            Some(Ok(Ok(Some(path)))) => {
+            Some(Ok(Ok(ui::Outcome::Edit(path)))) => {
                 if let Err(error) = output.finish().await {
                     ui_result = Some(Ok(Err(error)));
                     break;
                 }
                 let result = tokio::select! {
                     result = edit_file(&path) => result,
-                    () = signals.wait() => break,
+                    mode = signals.wait() => {
+                        exit_mode = mode;
+                        break;
+                    },
+                    _ = panic_rx.recv() => {
+                        ui_result = Some(Ok(Err(anyhow::anyhow!("a boxtui task panicked"))));
+                        break;
+                    },
                     result = &mut worker => {
                         worker_result = Some(result);
                         break;
@@ -128,8 +155,10 @@ async fn run(settings: config::Settings) -> Result<()> {
                 let _ = management_commands.try_send(command);
             }
             outcome => {
-                // Cancel the supervisor before waiting for a possibly backlogged terminal.
-                let _ = shutdown.try_send(());
+                if let Some(Ok(Ok(ui::Outcome::Exit(mode)))) = &outcome {
+                    exit_mode = *mode;
+                }
+                let _ = shutdown.try_send(exit_mode);
                 ui_result = outcome.map(|result| result.map(|result| result.map(|_| ())));
                 if let Err(error) = output.finish().await
                     && ui_result
@@ -143,7 +172,7 @@ async fn run(settings: config::Settings) -> Result<()> {
         }
     }
 
-    let _ = shutdown.try_send(());
+    let _ = shutdown.try_send(exit_mode);
     drop(event_rx);
     drop(services);
     manager.abort();
@@ -160,16 +189,38 @@ async fn run(settings: config::Settings) -> Result<()> {
             }
         },
     );
-    let cleanup = match worker_result {
+    let detached = match worker_result {
         Some(result) => result,
         None => worker.await,
     }
-    .context("kernel supervisor failed")?;
-    match ui_result {
-        Some(Ok(result)) => result.and(cleanup),
-        Some(Err(payload)) => panic::resume_unwind(payload),
-        None => cleanup,
+    .context("kernel supervisor failed")??;
+    if let Some(detached) = detached
+        && matches!(ui_result, Some(Ok(Ok(()))))
+    {
+        print_detached(&detached);
     }
+    match ui_result {
+        Some(Ok(result)) => result,
+        Some(Err(payload)) => panic::resume_unwind(payload),
+        None => Ok(()),
+    }
+}
+
+fn print_detached(detached: &core::Detached) {
+    let ports = if detached.ports.is_empty() {
+        "none".into()
+    } else {
+        detached
+            .ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!(
+        "sing-box is running in the background (PID {}, listening ports: {ports}). Reopen boxtui to attach.",
+        detached.pid
+    );
 }
 
 fn early_exit(result: Result<Result<()>, tokio::task::JoinError>, service: &str) -> anyhow::Error {
@@ -216,11 +267,11 @@ impl Signals {
         })
     }
 
-    async fn wait(&mut self) {
+    async fn wait(&mut self) -> ExitMode {
         tokio::select! {
-            _ = self.interrupt.recv() => {},
-            _ = self.terminate.recv() => {},
-            _ = self.hangup.recv() => {},
+            _ = self.interrupt.recv() => ExitMode::Stop,
+            _ = self.terminate.recv() => ExitMode::Stop,
+            _ = self.hangup.recv() => ExitMode::Detach,
         }
     }
 }
@@ -244,11 +295,11 @@ impl Signals {
         })
     }
 
-    async fn wait(&mut self) {
+    async fn wait(&mut self) -> ExitMode {
         tokio::select! {
-            _ = self.interrupt.recv() => {},
-            _ = self.console_break.recv() => {},
-            _ = self.console_close.recv() => {},
+            _ = self.interrupt.recv() => ExitMode::Stop,
+            _ = self.console_break.recv() => ExitMode::Stop,
+            _ = self.console_close.recv() => ExitMode::Stop,
         }
     }
 }

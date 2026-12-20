@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use tempfile::{Builder, NamedTempFile};
+use tempfile::{Builder, NamedTempFile, TempPath};
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -20,6 +20,31 @@ use crate::config::write_atomic;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const SNAPSHOT_PREFIX: &str = "core-config.";
+const SNAPSHOT_SUFFIX: &str = ".json";
+const SNAPSHOT_RANDOM_BYTES: usize = 12;
+
+fn snapshot_file(runtime: &Path) -> std::io::Result<NamedTempFile> {
+    Builder::new()
+        .prefix(SNAPSHOT_PREFIX)
+        .suffix(SNAPSHOT_SUFFIX)
+        .rand_bytes(SNAPSHOT_RANDOM_BYTES)
+        .tempfile_in(runtime)
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_snapshot(path: &Path, runtime: &Path) -> bool {
+    path.parent() == Some(runtime)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(SNAPSHOT_PREFIX))
+            .and_then(|name| name.strip_suffix(SNAPSHOT_SUFFIX))
+            .is_some_and(|name| {
+                name.len() == SNAPSHOT_RANDOM_BYTES
+                    && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+}
 
 #[derive(Clone)]
 pub struct Input {
@@ -32,7 +57,7 @@ pub struct Input {
 pub struct Prepared {
     executable: PathBuf,
     working_dir: PathBuf,
-    config: NamedTempFile,
+    config: TempPath,
 }
 
 pub struct Validation {
@@ -47,23 +72,55 @@ pub struct Output {
 }
 
 impl Prepared {
+    #[cfg(target_os = "linux")]
+    pub fn attach(executable: PathBuf, working_dir: PathBuf, path: PathBuf) -> Result<Self> {
+        let mut config = TempPath::try_from_path(path)?;
+        config.disable_cleanup(true);
+        Ok(Self {
+            executable,
+            working_dir,
+            config,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn path(&self) -> &Path {
+        &self.config
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn preserve(&mut self, enabled: bool) {
+        self.config.disable_cleanup(enabled);
+    }
+
     pub fn uses_executable(&self, path: &Path) -> bool {
         self.executable == path
     }
 
     pub async fn rendered(&self) -> Result<Rendered> {
         Ok(Rendered {
-            bytes: fs::read(self.config.path()).await?,
+            bytes: fs::read(&self.config).await?,
             working_dir: self.working_dir.clone(),
         })
     }
 
     pub async fn log_credentials(&self) -> Vec<String> {
-        let Ok(bytes) = fs::read(self.config.path()).await else {
+        let Ok(bytes) = fs::read(&self.config).await else {
             return Vec::new();
         };
-        serde_json::from_slice(&bytes)
-            .map(|config| log_credentials(&config))
+        read_native_json(&bytes)
+            .as_ref()
+            .map(log_credentials)
             .unwrap_or_default()
     }
 
@@ -74,15 +131,14 @@ impl Prepared {
 
     #[cfg(unix)]
     pub fn write_for_reload(&self, bytes: &[u8]) -> Result<()> {
-        write_atomic(self.config.path(), bytes)
+        write_atomic(&self.config, bytes)
     }
 
     pub async fn endpoint(&self) -> Result<Option<crate::clash_api::Endpoint>> {
-        let bytes = fs::read(self.config.path()).await?;
-        match serde_json::from_slice(&bytes) {
-            Ok(config) => crate::clash_api::Endpoint::from_config(&config),
-            // The kernel supports native input such as JSON with comments.
-            Err(_) => Ok(None),
+        let bytes = fs::read(&self.config).await?;
+        match read_native_json(&bytes) {
+            Some(config) => crate::clash_api::Endpoint::from_config(&config),
+            None => Ok(None),
         }
     }
 
@@ -90,14 +146,29 @@ impl Prepared {
         let mut command = Command::new(&self.executable);
         command
             .args([operation, "-c"])
-            .arg(self.config.path())
+            .arg(&self.config)
             .current_dir(&self.working_dir);
         command
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub fn start(&self) -> Result<Process> {
         Process::spawn(&mut self.command("run")).context("starting sing-box")
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn start(&self, stdout: std::fs::File, stderr: std::fs::File) -> Result<Process> {
+        Process::background(&mut self.command("run"), stdout, stderr).context("starting sing-box")
+    }
+}
+
+pub(super) fn read_native_json(bytes: &[u8]) -> Option<serde_json::Value> {
+    if let Ok(config) = serde_json::from_slice(bytes) {
+        return Some(config);
+    }
+    let mut normalized = bytes.to_vec();
+    json_strip_comments::strip_slice(&mut normalized).ok()?;
+    serde_json::from_slice(&normalized).ok()
 }
 
 pub fn resolve_executable(custom: Option<&Path>) -> Result<PathBuf> {
@@ -149,16 +220,14 @@ pub async fn validate(input: &Input) -> Result<Validation> {
         working_dir,
         config: snapshot(source, &input.runtime)
             .await
-            .with_context(|| format!("reading configuration {}", source.display()))?,
+            .with_context(|| format!("reading configuration {}", source.display()))?
+            .into_temp_path(),
     };
     check(prepared).await
 }
 
 pub async fn validate_rendered(input: &Input, rendered: &Rendered) -> Result<Validation> {
-    let config = Builder::new()
-        .prefix("config.")
-        .suffix(".json")
-        .tempfile_in(&input.runtime)?;
+    let config = snapshot_file(&input.runtime)?;
     let mut writer = fs::File::from_std(config.reopen()?);
     writer.write_all(&rendered.bytes).await?;
     writer.flush().await?;
@@ -166,7 +235,7 @@ pub async fn validate_rendered(input: &Input, rendered: &Rendered) -> Result<Val
     let prepared = Prepared {
         executable: resolve_executable(input.executable.as_deref())?,
         working_dir: rendered.working_dir.clone(),
-        config,
+        config: config.into_temp_path(),
     };
     check(prepared).await
 }
@@ -225,10 +294,7 @@ async fn snapshot(source: &Path, runtime: &Path) -> Result<NamedTempFile> {
         bail!("configuration must be a regular file");
     }
     let mut source = fs::File::open(source).await?;
-    let snapshot = Builder::new()
-        .prefix("config.")
-        .suffix(".json")
-        .tempfile_in(runtime)?;
+    let snapshot = snapshot_file(runtime)?;
     let mut writer = fs::File::from_std(snapshot.reopen()?);
     tokio::io::copy(&mut source, &mut writer).await?;
     writer.flush().await?;
@@ -273,6 +339,18 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn native_metadata_accepts_comments_and_preserves_strings() {
+        let input = br#"{
+            // Comment supported by native sing-box files.
+            "experimental": {
+                "clash_api": { "secret": "some///*secret*/", },
+            },
+        }"#;
+        let config = read_native_json(input).unwrap();
+        assert_eq!(log_credentials(&config), ["some///*secret*/"]);
+    }
 
     #[tokio::test]
     async fn snapshot_preserves_the_exact_checked_bytes() {

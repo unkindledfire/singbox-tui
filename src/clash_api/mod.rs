@@ -39,7 +39,7 @@ pub enum Command {
 }
 
 pub enum Event {
-    Reset,
+    Reset { controller: bool },
     Groups(Vec<Group>),
     Delays(Vec<(String, Option<u64>)>),
     Mode(Mode),
@@ -49,7 +49,7 @@ pub enum Event {
     Log(Log),
     Rules(Vec<Rule>),
     Notice(Result<(), String>),
-    Busy(bool),
+    Busy(Option<&'static str>),
 }
 
 pub async fn run(
@@ -92,7 +92,13 @@ pub async fn run(
         let Some(endpoint) = next else {
             return Ok(());
         };
-        if events.send(Event::Reset).await.is_err() {
+        if events
+            .send(Event::Reset {
+                controller: endpoint.is_some(),
+            })
+            .await
+            .is_err()
+        {
             return Ok(());
         }
         // Drop requests queued for a previous kernel before activating the new endpoint.
@@ -181,13 +187,10 @@ async fn api_requests(
             },
             finished = measurements.join_next(), if !measurements.is_empty() => {
                 if let Some(result) = finished {
-                    send(events, Event::Busy(false)).await;
+                    send(events, Event::Busy(None)).await;
                     let result = result.context("outbound delay task failed").and_then(|result| result);
                     match result {
-                        Ok(delays) => {
-                            send(events, Event::Delays(delays)).await;
-                            notice(events, Ok(())).await;
-                        }
+                        Ok(delays) => send(events, Event::Delays(delays)).await,
                         Err(error) => notice(events, Err(error)).await,
                     }
                 }
@@ -196,12 +199,12 @@ async fn api_requests(
                 let command = command?;
                 match command {
                     Command::Configure(next) => {
-                        send(events, Event::Busy(false)).await;
+                        send(events, Event::Busy(None)).await;
                         return Some(next);
                     }
                     Command::Delay { nodes } => {
                         if measurements.is_empty() {
-                            send(events, Event::Busy(true)).await;
+                            send(events, Event::Busy(Some("Testing latency…"))).await;
                             let client = client.clone();
                             let delay_url = options.delay_url.clone();
                             measurements.spawn(async move {
@@ -212,9 +215,18 @@ async fn api_requests(
                         }
                     }
                     _ => {
-                        send(events, Event::Busy(true)).await;
+                        let activity = match &command {
+                            Command::Refresh => "Refreshing runtime data…",
+                            Command::Select { .. } => "Switching node…",
+                            Command::Mode(_) => "Switching mode…",
+                            Command::Disconnect(_) => "Disconnecting…",
+                            Command::Configure(_) | Command::Delay { .. } => unreachable!(),
+                        };
+                        send(events, Event::Busy(Some(activity))).await;
                         let result = execute_command(client, events, command).await;
-                        send(events, Event::Busy(!measurements.is_empty())).await;
+                        send(events, Event::Busy(
+                            (!measurements.is_empty()).then_some("Testing latency…")
+                        )).await;
                         notice(events, result).await;
                     }
                 }

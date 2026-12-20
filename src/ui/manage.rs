@@ -17,20 +17,20 @@ use crate::{
 use super::{
     app::{Action, App, Hit, HitMap, Page, display_text},
     runtime::{Cursor, bytes, selected},
-    view::{centered, panel},
+    view::{centered, column, elide, focus_panel, focus_row, panel},
 };
 
 #[derive(Default)]
 pub(super) struct Management {
     pub snapshot: Snapshot,
-    pub busy: bool,
+    pub busy: Option<&'static str>,
     pub modal: Option<Modal>,
     subscriptions: Cursor,
     profiles: Cursor,
     rules: Cursor,
     settings: Cursor,
     settings_horizontal: u16,
-    focus_profiles: bool,
+    pub(super) focus_profiles: bool,
 }
 
 pub(super) enum Modal {
@@ -249,12 +249,32 @@ impl Management {
         )
     }
 
+    pub fn select_subscription(&mut self, name: &str) {
+        if let Some(index) = self
+            .snapshot
+            .subscriptions
+            .iter()
+            .position(|sub| sub.name == name)
+        {
+            self.subscriptions.index = index;
+            self.focus_profiles = false;
+        }
+    }
+
     pub fn event(&mut self, event: Event) -> Option<(NoticeLevel, String)> {
         match event {
             Event::Snapshot(snapshot) => {
                 self.snapshot = snapshot;
                 self.subscriptions.clamp(self.snapshot.subscriptions.len());
                 self.profiles.clamp(self.snapshot.profiles.len());
+            }
+            Event::SubscriptionImported { message, .. } => {
+                let next = if self.snapshot.profiles.is_empty() {
+                    "3 Profiles · A Create a profile"
+                } else {
+                    "3 Profiles · → then Enter to apply"
+                };
+                return Some((NoticeLevel::Info, format!("{message}\n{next}")));
             }
             Event::Notice(result) => {
                 return Some(match result {
@@ -534,15 +554,8 @@ pub(super) fn draw_profiles(
         (area, Rect::default())
     };
     if !subscriptions.is_empty() {
-        let pane = panel(
-            frame,
-            subscriptions,
-            if view.focus_profiles {
-                " Subscriptions "
-            } else {
-                " Subscriptions · focus "
-            },
-        );
+        let focused = !view.focus_profiles;
+        let pane = focus_panel(frame, subscriptions, "Subscriptions", focused);
         let [list, quota] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(u16::from(pane.height >= 3)),
@@ -555,18 +568,21 @@ pub(super) fn draw_profiles(
         for (row, index) in range.enumerate() {
             hits.row(list, row, Hit::Subscription(index));
             let sub = &view.snapshot.subscriptions[index];
-            lines.push(Line::styled(
-                format!(
-                    "{} {}  {} nodes",
-                    if sub.enabled { "●" } else { "○" },
-                    display_text(&sub.name),
-                    sub.nodes,
-                ),
-                selected(index == view.subscriptions.index),
+            let nodes = format!("{} nodes", sub.nodes);
+            let name = format!(
+                "{} {}",
+                if sub.enabled { "●" } else { "○" },
+                display_text(&sub.name)
+            );
+            lines.push(summary_row(
+                &name,
+                &nodes,
+                list.width,
+                focus_row(index == view.subscriptions.index, focused),
             ));
         }
         if lines.is_empty() {
-            lines.push(Line::raw("No subscriptions · a Add"));
+            lines.push(Line::raw("a Import a subscription"));
         }
         frame.render_widget(Paragraph::new(lines), list);
         if let Some(sub) = view.snapshot.subscriptions.get(view.subscriptions.index) {
@@ -586,15 +602,8 @@ pub(super) fn draw_profiles(
         }
     }
     if !profiles.is_empty() {
-        let pane = panel(
-            frame,
-            profiles,
-            if view.focus_profiles {
-                " Profiles · focus "
-            } else {
-                " Profiles "
-            },
-        );
+        let focused = view.focus_profiles;
+        let pane = focus_panel(frame, profiles, "Profiles", focused);
         let range = view
             .profiles
             .window(view.snapshot.profiles.len(), pane.height);
@@ -602,20 +611,36 @@ pub(super) fn draw_profiles(
         for (row, index) in range.enumerate() {
             hits.row(pane, row, Hit::Profile(index));
             let profile = &view.snapshot.profiles[index];
-            lines.push(Line::styled(
-                format!(
-                    "{} {}  {}",
-                    if profile.active { "●" } else { "○" },
-                    display_text(&profile.name),
-                    if profile.raw { "JSON" } else { "managed" },
-                ),
-                selected(index == view.profiles.index),
+            let kind = if profile.raw { "JSON" } else { "managed" };
+            let name = format!(
+                "{} {}",
+                if profile.active { "●" } else { "○" },
+                display_text(&profile.name)
+            );
+            lines.push(summary_row(
+                &name,
+                kind,
+                pane.width,
+                focus_row(index == view.profiles.index, focused),
             ));
         }
         if lines.is_empty() {
-            lines.push(Line::raw("No profiles · A Add"));
+            lines.push(Line::raw("A Create a profile"));
         }
         frame.render_widget(Paragraph::new(lines), pane);
+    }
+}
+
+fn summary_row(name: &str, detail: &str, width: u16, style: Style) -> Line<'static> {
+    let name_width = width.saturating_sub(detail.cell_width() + 2);
+    if name_width >= 4 {
+        Line::from(vec![
+            Span::raw(format!("{}  ", column(name, name_width))),
+            Span::styled(detail.to_owned(), Style::default().fg(Color::Gray)),
+        ])
+        .style(style)
+    } else {
+        Line::styled(elide(name, width), style)
     }
 }
 
@@ -630,35 +655,71 @@ fn quota_label(sub: &SubscriptionSummary) -> String {
 }
 
 fn expiry(timestamp: Option<u64>) -> String {
-    timestamp
-        .and_then(|timestamp| i64::try_from(timestamp).ok())
-        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp(timestamp).ok())
-        .map_or_else(
-            || "No expiry reported".into(),
-            |date| format!("Expires {}", date.date()),
-        )
+    expiry_date(timestamp).map_or_else(
+        || "No expiry reported".into(),
+        |date| format!("Expires {date}"),
+    )
+}
+
+fn expiry_date(timestamp: Option<u64>) -> Option<time::Date> {
+    let timestamp = i64::try_from(timestamp?).ok()?;
+    let date = time::OffsetDateTime::from_unix_timestamp(timestamp).ok()?;
+    Some(date.date())
 }
 
 pub(super) fn draw_overview(frame: &mut Frame<'_>, area: Rect, snapshot: &Snapshot) {
     let inner = panel(frame, area, " Subscription quotas ");
-    let lines: Vec<_> = snapshot
+    let capacity = usize::from(inner.height);
+    let subscriptions = snapshot
         .subscriptions
         .iter()
         .filter(|sub| sub.enabled)
-        .take(usize::from(inner.height))
-        .map(|sub| {
-            let remaining = sub.total.map_or_else(
-                || "Allowance unknown".into(),
-                |total| format!("{} remaining", bytes(total.saturating_sub(sub.used))),
-            );
-            Line::raw(format!(
-                "{}  {}  {}",
-                display_text(&sub.name),
-                remaining,
-                expiry(sub.expire)
-            ))
-        })
-        .collect();
+        .take(capacity);
+    let mut spare_rows = capacity - subscriptions.clone().count();
+    let mut lines = Vec::with_capacity(capacity);
+
+    for sub in subscriptions {
+        let name = display_text(&sub.name);
+        let remaining = sub.total.map(|total| bytes(total.saturating_sub(sub.used)));
+        let date = expiry_date(sub.expire);
+        let allowance = remaining.as_ref().map_or_else(
+            || "Allowance unknown".into(),
+            |amount| format!("{amount} remaining"),
+        );
+        let expiry = date.map_or_else(
+            || "No expiry reported".into(),
+            |date| format!("Expires {date}"),
+        );
+        let details = format!("{allowance}  {expiry}");
+        let name_width = inner.width.saturating_sub(details.cell_width() + 2);
+        if name.cell_width() <= name_width && name_width > 0 {
+            lines.push(Line::raw(format!("{name}  {details}")));
+            continue;
+        }
+
+        let allowance =
+            remaining.map_or_else(|| "Quota unknown".into(), |amount| format!("{amount} left"));
+        let date = date.map_or_else(|| "No expiry".into(), |date| date.to_string());
+        let compact = format!("{allowance}  ·  {date}");
+        if spare_rows > 0 {
+            let details = if details.cell_width() <= inner.width {
+                &details
+            } else {
+                &compact
+            };
+            lines.push(Line::raw(elide(&name, inner.width)));
+            lines.push(Line::raw(elide(details, inner.width)));
+            spare_rows -= 1;
+        } else {
+            let name_width = inner.width.saturating_sub(compact.cell_width() + 2);
+            let line = if name_width >= 4 {
+                format!("{}  {compact}", elide(&name, name_width))
+            } else {
+                elide(&compact, inner.width)
+            };
+            lines.push(Line::raw(line));
+        }
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -747,7 +808,14 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal) {
         23
     };
     let popup = centered(area, 76, height);
-    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Clear,
+        if matches!(modal, Modal::Preview { .. }) {
+            area
+        } else {
+            popup
+        },
+    );
     match modal {
         Modal::AddSubscription(input) => draw_subscription_input(frame, popup, input),
         Modal::Form {
@@ -881,27 +949,25 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .runtime
         .mode
         .as_ref()
-        .map_or_else(|| "unavailable".into(), ToString::to_string);
-    let state = |enabled| if enabled { "on" } else { "off" };
-    let proxy = if cfg!(windows) {
-        format!("System proxy  {}", state(data.system_proxy))
+        .map_or_else(|| "—".into(), ToString::to_string);
+    let port = if data.mixed_port == 0 {
+        "—".into()
     } else {
-        "Shell proxy commands".into()
+        data.mixed_port.to_string()
     };
-    let lines = [
-        format!("Mode  {mode}   Mixed port  {}", data.mixed_port),
-        format!(
-            "LAN  {}   TUN  {}   {proxy}",
-            state(data.lan),
-            state(data.tun),
-        ),
-        "m Mode  L LAN  T TUN  P System proxy".into(),
-    ];
+    let state = |enabled| if enabled { "on" } else { "off" };
     let inner = panel(frame, area, " Network ");
-    frame.render_widget(
-        Paragraph::new(lines.map(Line::raw).to_vec()).wrap(Wrap { trim: false }),
-        inner,
-    );
+    let network = format!("Mode {mode}   Mixed port {port}");
+    let mut features = format!("LAN {}   TUN {}", state(data.lan), state(data.tun));
+    let keys = if cfg!(windows) {
+        features.push_str(&format!("   Proxy {}", state(data.system_proxy)));
+        "L LAN  T TUN  P System proxy"
+    } else {
+        "L LAN  T TUN  P Shell proxy"
+    };
+    let lines =
+        [network.as_str(), features.as_str(), keys].map(|line| Line::raw(elide(line, inner.width)));
+    frame.render_widget(Paragraph::new(lines.to_vec()), inner);
 }
 
 #[cfg(test)]

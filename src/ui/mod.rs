@@ -4,6 +4,9 @@ mod output;
 mod runtime;
 mod view;
 
+#[cfg(test)]
+mod snapshots;
+
 use std::{io, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
@@ -16,7 +19,7 @@ use futures_util::StreamExt;
 use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend, layout::Rect};
 use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 
-use crate::core::{Command, Event, NoticeLevel};
+use crate::core::{Command, Event, ExitMode, NoticeLevel};
 use crate::{clash_api, management};
 
 use self::app::{Action, App};
@@ -48,13 +51,18 @@ impl Services {
     }
 }
 
+pub enum Outcome {
+    Exit(ExitMode),
+    Edit(PathBuf),
+}
+
 pub async fn run(
     commands: &mpsc::Sender<Command>,
     events: &mut mpsc::Receiver<Event>,
     config_path: PathBuf,
     output: &mut Output,
     services: &mut Services,
-) -> Result<Option<PathBuf>> {
+) -> Result<Outcome> {
     let area = output.initial_size().await?;
     let bytes = FrameBytes::default();
     let mut terminal = render_terminal(&bytes, area)?;
@@ -86,12 +94,16 @@ pub async fn run(
             event = input.recv() => match event {
                 Some(DriverEvent::Input(CrosstermEvent::Key(key))) => {
                     let action = app.key(key);
-                    if apply(action, &mut app, commands, services) { return Ok(None); }
+                    if let Some(mode) = apply(action, &mut app, commands, services) {
+                        return Ok(Outcome::Exit(mode));
+                    }
                     redraw = true;
                 }
                 Some(DriverEvent::Input(CrosstermEvent::Mouse(mouse))) => {
                     let action = app.mouse(mouse);
-                    if apply(action, &mut app, commands, services) { return Ok(None); }
+                    if let Some(mode) = apply(action, &mut app, commands, services) {
+                        return Ok(Outcome::Exit(mode));
+                    }
                     redraw = true;
                 }
                 Some(DriverEvent::Input(CrosstermEvent::Paste(pasted))) => {
@@ -121,11 +133,9 @@ pub async fn run(
             event = services.management_events.recv(), if management_open => match event {
                 Some(management::Event::EditFile(path)) => {
                     services.app = Some(app);
-                    return Ok(Some(path));
+                    return Ok(Outcome::Edit(path));
                 },
-                Some(event) => if let Some((level, text)) = app.management.event(event) {
-                    app.notify(level, text);
-                },
+                Some(event) => app.management_event(event),
                 None => management_open = false,
             },
         }
@@ -137,9 +147,9 @@ fn apply(
     app: &mut App,
     commands: &mpsc::Sender<Command>,
     services: &Services,
-) -> bool {
+) -> Option<ExitMode> {
     match action {
-        Action::Quit => return true,
+        Action::Quit(mode) => return Some(mode),
         Action::Send(command) => {
             send(commands, command, "Kernel controller", app);
         }
@@ -155,10 +165,8 @@ fn apply(
             app.confirm = Some((message, Action::Runtime(command)))
         }
         Action::Manage(command) => {
-            let message = match &command {
-                management::Command::ImportSubscription { name, .. } => {
-                    Some(format!("Importing subscription {name}…"))
-                }
+            let import = match &command {
+                management::Command::ImportSubscription { name, .. } => Some(name.clone()),
                 _ => None,
             };
             if send(
@@ -166,14 +174,15 @@ fn apply(
                 command,
                 "Management controller",
                 app,
-            ) && let Some(message) = message
+            ) && let Some(name) = import
             {
-                app.notify(NoticeLevel::Info, message);
+                app.notify(NoticeLevel::Info, format!("Importing subscription {name}…"));
+                app.pending_import_focus = Some(name);
             }
         }
         Action::Continue => (),
     }
-    false
+    None
 }
 
 fn send<T>(sender: &mpsc::Sender<T>, command: T, name: &str, app: &mut App) -> bool {

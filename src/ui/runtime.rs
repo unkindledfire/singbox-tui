@@ -6,20 +6,20 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Row, Sparkline, Table},
+    widgets::{Paragraph, Row, Sparkline, Table, Wrap},
 };
 
 use crate::{
     clash_api::{Command, Connection, Connections, Event, Group, Mode, Node, Rule, Traffic},
-    core::NoticeLevel,
+    core::{KernelState, NoticeLevel},
 };
 
 use super::{
     app::{Action, Hit, HitMap, display_text},
-    view::panel,
+    view::{column, elide, focus_panel, focus_row, panel},
 };
 
 const TRAFFIC_SAMPLES: usize = 90;
@@ -31,7 +31,9 @@ pub(super) struct Runtime {
     pub connections: ConnectionView,
     pub rules: Vec<Rule>,
     pub mode: Option<Mode>,
-    pub busy: bool,
+    pub busy: Option<&'static str>,
+    controller: bool,
+    groups_loaded: bool,
     pub memory: Option<u64>,
     pub traffic: Traffic,
     pub up: VecDeque<u64>,
@@ -44,15 +46,19 @@ pub(super) struct Runtime {
 impl Runtime {
     pub fn event(&mut self, event: Event) -> Option<(NoticeLevel, String)> {
         match event {
-            Event::Reset => {
+            Event::Reset { controller } => {
                 let view = std::mem::take(&mut self.proxies);
-                *self = Self::default();
+                *self = Self {
+                    controller,
+                    ..Self::default()
+                };
                 self.proxies = view;
             }
             Event::Groups(groups) => {
                 let old_group = self.group().map(|group| group.name.clone());
                 let old_node = self.node().map(|node| node.name.clone());
                 self.groups = groups;
+                self.groups_loaded = true;
                 if let Some(old_group) = old_group
                     && let Some(index) =
                         self.groups.iter().position(|group| group.name == old_group)
@@ -62,6 +68,8 @@ impl Runtime {
                 self.restore_node(old_node);
             }
             Event::Delays(delays) => {
+                let tested = delays.len();
+                let timed_out = delays.iter().filter(|(_, delay)| delay.is_none()).count();
                 let old_node = self.node().map(|node| node.name.clone());
                 for (name, delay) in delays {
                     self.missed.insert(name.clone(), delay.is_none());
@@ -72,6 +80,10 @@ impl Runtime {
                     }
                 }
                 self.restore_node(old_node);
+                return Some((
+                    NoticeLevel::Info,
+                    format!("Latency test complete · {tested} tested · {timed_out} timed out"),
+                ));
             }
             Event::Mode(mode) => self.mode = Some(mode),
             Event::Traffic(traffic) => {
@@ -96,6 +108,15 @@ impl Runtime {
             Event::Log(_) => return None,
         }
         None
+    }
+
+    fn empty_data_hint(&self, state: KernelState) -> Option<&'static str> {
+        match state {
+            KernelState::Stopped | KernelState::Failed => Some("1 Dashboard · s Start"),
+            KernelState::Starting => Some("Waiting for sing-box…"),
+            KernelState::Running { .. } if !self.controller => Some("Clash API is unavailable"),
+            KernelState::Running { .. } => None,
+        }
     }
 
     fn group(&self) -> Option<&Group> {
@@ -253,7 +274,7 @@ fn sample(series: &mut VecDeque<u64>, value: u64) {
 pub(super) struct Proxies {
     group: Cursor,
     pub node: Cursor,
-    focus_nodes: bool,
+    pub(super) focus_nodes: bool,
     sort: Sort,
     pub search: Search,
 }
@@ -361,9 +382,10 @@ fn fuzzy_match(text: &str, needle: &str) -> bool {
 pub(super) struct ConnectionView {
     latest: Connections,
     shown: Connections,
+    received: bool,
     pub cursor: Cursor,
     pub search: Search,
-    paused: bool,
+    pub(super) paused: bool,
     sort: ConnectionSort,
 }
 
@@ -377,6 +399,7 @@ enum ConnectionSort {
 
 impl ConnectionView {
     fn update(&mut self, connections: Connections) {
+        self.received = true;
         if self.paused {
             self.latest = connections;
             return;
@@ -497,7 +520,15 @@ pub(super) fn draw_proxies(
     area: Rect,
     runtime: &mut Runtime,
     hits: &mut HitMap,
-) {
+    state: KernelState,
+) -> bool {
+    let group_hint = runtime
+        .empty_data_hint(state)
+        .unwrap_or(if runtime.groups_loaded {
+            "No strategy groups"
+        } else {
+            "Waiting for strategy groups…"
+        });
     let both = area.width >= 45;
     let (groups, nodes) = if both {
         let [groups, nodes] =
@@ -509,12 +540,8 @@ pub(super) fn draw_proxies(
         (area, Rect::default())
     };
     if !groups.is_empty() {
-        let title = if runtime.proxies.focus_nodes {
-            " Groups "
-        } else {
-            " Groups · focus "
-        };
-        let inner = panel(frame, groups, title);
+        let focused = !runtime.proxies.focus_nodes;
+        let inner = focus_panel(frame, groups, "Groups", focused);
         let range = runtime
             .proxies
             .group
@@ -523,40 +550,44 @@ pub(super) fn draw_proxies(
         for (row, index) in range.enumerate() {
             let group = &runtime.groups[index];
             hits.row(inner, row, Hit::Group(group.name.clone()));
-            let label = if both {
-                format!(
-                    "{}  {}",
-                    display_text(&group.name),
-                    display_text(&group.kind)
-                )
+            let name = display_text(&group.name);
+            let label = if inner.width >= 24 {
+                let kind = display_text(&group.kind);
+                let width = inner.width.saturating_sub(12);
+                format!("{}  {}", column(&name, width), elide(&kind, 10))
             } else {
-                display_text(&group.name)
+                elide(&name, inner.width)
             };
             lines.push(Line::styled(
                 label,
-                selected(index == runtime.proxies.group.index),
+                focus_row(index == runtime.proxies.group.index, focused),
             ));
         }
-        if lines.is_empty() {
-            lines.push(Line::raw("No strategy groups"));
+        if lines.is_empty() && focused {
+            frame.render_widget(
+                Paragraph::new(group_hint)
+                    .style(Style::default().fg(Color::Gray))
+                    .wrap(Wrap { trim: true }),
+                inner,
+            );
+        } else {
+            frame.render_widget(Paragraph::new(lines), inner);
         }
-        frame.render_widget(Paragraph::new(lines), inner);
     }
     if nodes.is_empty() {
-        return;
+        return false;
     }
-    let title = if runtime.proxies.focus_nodes {
-        " Nodes · focus "
-    } else {
-        " Nodes "
-    };
-    let inner = panel(frame, nodes, title);
+    let focused = runtime.proxies.focus_nodes;
+    let inner = focus_panel(frame, nodes, "Nodes", focused);
     let footer = u16::from(inner.height > 1);
     let mut cursor = std::mem::take(&mut runtime.proxies.node);
     let nodes = runtime.nodes();
     let group = runtime.group();
     let current = group.map(|group| group.current.as_str());
     let range = cursor.window(nodes.len(), inner.height - footer);
+    let protocol_width = if inner.width >= 30 { 12 } else { 0 };
+    let delay_width = inner.width.min(10);
+    let name_width = inner.width.saturating_sub(delay_width + protocol_width + 2);
     let mut lines = Vec::new();
     for (row, index) in range.enumerate() {
         let node = nodes[index];
@@ -571,42 +602,71 @@ pub(super) fn draw_proxies(
             );
         }
         let (badge, color) = match node.delay {
-            Some(delay) if delay < 200 => (format!("{delay} ms"), Color::Green),
-            Some(delay) if delay < 500 => (format!("{delay} ms"), Color::Yellow),
-            Some(delay) => (format!("{delay} ms"), Color::Red),
+            Some(delay) => {
+                let color = match delay {
+                    0..200 => Color::Green,
+                    200..500 => Color::Yellow,
+                    _ => Color::Red,
+                };
+                let value = if delay >= 1_000_000 {
+                    "≥1000 s".into()
+                } else {
+                    format!("{delay} ms")
+                };
+                (value, color)
+            }
             None if runtime.missed.get(&node.name) == Some(&true) => ("timeout".into(), Color::Red),
-            None => ("unmeasured".into(), Color::DarkGray),
+            None => ("unmeasured".into(), Color::Gray),
         };
         let current_marker = if current == Some(node.name.as_str()) {
             "● "
         } else {
             "  "
         };
-        lines.push(
-            Line::from(vec![
-                Span::raw(format!("{current_marker}{}  ", display_text(&node.name))),
-                Span::styled(display_text(&node.kind), Style::default().fg(Color::Cyan)),
-                Span::styled(format!("  {badge}"), Style::default().fg(color)),
-            ])
-            .style(selected(index == cursor.index)),
-        );
+        let name = format!("{current_marker}{}", display_text(&node.name));
+        let mut spans = Vec::new();
+        if name_width > 0 {
+            spans.push(Span::raw(format!("{}  ", column(&name, name_width))));
+        }
+        if protocol_width > 0 {
+            let protocol = display_text(&node.kind);
+            spans.push(Span::styled(
+                format!("{}  ", column(&protocol, protocol_width - 2)),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        spans.push(Span::styled(
+            elide(&badge, delay_width),
+            Style::default().fg(color),
+        ));
+        lines.push(Line::from(spans).style(focus_row(index == cursor.index, focused)));
     }
     if lines.is_empty() {
-        lines.push(Line::raw("No matching nodes"));
+        let hint = match group {
+            Some(group) if !group.nodes.is_empty() => Some("No matching nodes"),
+            Some(_) => Some("This group has no nodes"),
+            None if focused => Some(group_hint),
+            None => None,
+        };
+        if let Some(hint) = hint {
+            lines.push(Line::styled(hint, Style::default().fg(Color::Gray)));
+        }
     }
+    let paragraph = Paragraph::new(lines);
+    let paragraph = if nodes.is_empty() {
+        paragraph.wrap(Wrap { trim: true })
+    } else {
+        paragraph
+    };
     frame.render_widget(
-        Paragraph::new(lines),
+        paragraph,
         Rect {
             height: inner.height - footer,
             ..inner
         },
     );
-    if footer > 0 {
-        let state = if runtime.busy {
-            "Working…"
-        } else {
-            runtime.proxies.sort.label()
-        };
+    if footer > 0 && !nodes.is_empty() {
+        let state = runtime.proxies.sort.label();
         frame.render_widget(
             Line::raw(state),
             Rect {
@@ -616,7 +676,9 @@ pub(super) fn draw_proxies(
             },
         );
     }
+    let has_nodes = !nodes.is_empty();
     runtime.proxies.node = cursor;
+    has_nodes
 }
 
 pub(super) fn draw_connections(
@@ -624,7 +686,9 @@ pub(super) fn draw_connections(
     area: Rect,
     runtime: &mut Runtime,
     hits: &mut HitMap,
-) {
+    state: KernelState,
+) -> bool {
+    let empty_data = runtime.empty_data_hint(state);
     let view = &mut runtime.connections;
     let title = if view.paused {
         " Connections · paused "
@@ -635,62 +699,106 @@ pub(super) fn draw_connections(
     let mut cursor = std::mem::take(&mut view.cursor);
     let rows = view.rows();
     let range = cursor.window(rows.len(), inner.height.saturating_sub(1));
-    if rows.is_empty() {
-        frame.render_widget(Line::raw("No matching connections"), inner);
-    } else {
-        let table_rows = range
-            .enumerate()
-            .map(|(row, index)| {
-                let item = rows[index];
-                hits.row(inner, row + 1, Hit::Connection(item.id.clone()));
-                let duration = item.started.map(|start| {
-                    (time::OffsetDateTime::now_utc() - start)
-                        .whole_seconds()
-                        .max(0)
-                });
-                let values = [
-                    display_text(&target(item)),
-                    display_text(&item.metadata.network),
-                    display_text(&format!("{} {}", item.rule, item.rule_payload)),
-                    display_text(&item.chains.join(" → ")),
-                    bytes(item.upload),
-                    bytes(item.download),
-                    duration.map_or_else(|| "—".into(), |duration| format!("{duration}s")),
-                ];
-                let values: Vec<_> = if inner.width < 50 {
-                    values.into_iter().take(2).collect()
-                } else {
-                    values.into_iter().collect()
-                };
-                Row::new(values).style(selected(index == cursor.index))
-            })
-            .collect::<Vec<_>>();
-        let (header, widths): (&[_], &[_]) = if inner.width < 50 {
-            (
-                &["Destination", "Net"],
-                &[Constraint::Min(8), Constraint::Length(5)],
-            )
+    let has_connections = !rows.is_empty();
+    if !has_connections {
+        let hint = if !view.shown.connections.is_empty() {
+            "No matching connections"
+        } else if view.paused {
+            "Updates paused"
         } else {
-            (
+            empty_data.unwrap_or(if view.received {
+                "No active connections"
+            } else {
+                "Waiting for connections…"
+            })
+        };
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(Style::default().fg(Color::Gray))
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
+    } else {
+        let (header, widths): (&[_], &[_]) = match inner.width {
+            0..=44 => (
+                &["Destination", "Net"],
+                &[Constraint::Min(8), Constraint::Length(4)],
+            ),
+            45..=93 => (
+                &["Destination", "Net", "Up", "Down"],
+                &[
+                    Constraint::Min(12),
+                    Constraint::Length(4),
+                    Constraint::Length(10),
+                    Constraint::Length(10),
+                ],
+            ),
+            _ => (
                 &["Destination", "Net", "Rule", "Chain", "Up", "Down", "Age"],
                 &[
                     Constraint::Fill(3),
                     Constraint::Length(4),
                     Constraint::Fill(2),
                     Constraint::Fill(2),
-                    Constraint::Length(8),
-                    Constraint::Length(8),
+                    Constraint::Length(10),
+                    Constraint::Length(10),
                     Constraint::Length(6),
                 ],
-            )
+            ),
         };
+        let columns = Layout::horizontal(widths.iter().copied())
+            .flex(Flex::Start)
+            .spacing(1)
+            .split(inner);
+        let table_rows = range
+            .enumerate()
+            .map(|(row, index)| {
+                let item = rows[index];
+                hits.row(inner, row + 1, Hit::Connection(item.id.clone()));
+                let mut values = vec![
+                    display_text(&target(item)),
+                    display_text(&item.metadata.network),
+                ];
+                if columns.len() == 7 {
+                    values.push(display_text(&format!(
+                        "{} {}",
+                        item.rule, item.rule_payload
+                    )));
+                    values.push(display_text(&item.chains.join(" → ")));
+                }
+                if columns.len() >= 4 {
+                    values.extend([bytes(item.upload), bytes(item.download)]);
+                }
+                if columns.len() == 7 {
+                    let age = item.started.map_or_else(
+                        || "—".into(),
+                        |start| {
+                            let elapsed = (time::OffsetDateTime::now_utc() - start)
+                                .whole_seconds()
+                                .max(0);
+                            format!("{elapsed}s")
+                        },
+                    );
+                    values.push(age);
+                }
+                Row::new(
+                    values
+                        .into_iter()
+                        .zip(columns.iter())
+                        .map(|(value, col)| elide(&value, col.width)),
+                )
+                .style(selected(index == cursor.index))
+            })
+            .collect::<Vec<_>>();
         frame.render_widget(
-            Table::new(table_rows, widths)
-                .header(Row::new(header.iter().copied()).style(Style::default().fg(Color::Cyan))),
+            Table::new(table_rows, widths).header(
+                Row::new(header.iter().copied()).style(Style::default().fg(Color::LightBlue)),
+            ),
             inner,
         );
     }
     view.cursor = cursor;
+    has_connections
 }
 
 pub(super) fn draw_traffic(frame: &mut Frame<'_>, area: Rect, runtime: &Runtime) {
@@ -748,7 +856,7 @@ pub(super) fn selected(is_selected: bool) -> Style {
 }
 
 pub(super) fn bytes(value: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut amount = value as f64;
     let mut units = UNITS.iter();
     let mut unit = units.next().unwrap_or(&"B");

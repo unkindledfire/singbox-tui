@@ -60,7 +60,11 @@ pub enum Command {
 pub enum Event {
     Snapshot(Snapshot),
     Notice(Result<String, String>),
-    Busy(bool),
+    Busy(Option<&'static str>),
+    SubscriptionImported {
+        name: String,
+        message: String,
+    },
     Form {
         title: String,
         text: String,
@@ -75,6 +79,7 @@ pub struct Snapshot {
     pub subscriptions: Vec<SubscriptionSummary>,
     pub profiles: Vec<ProfileSummary>,
     pub active_profile: Option<String>,
+    pub has_config: bool,
     pub data_dir: String,
     pub mixed_port: u16,
     pub api_port: u16,
@@ -134,6 +139,11 @@ struct SubscriptionFetch {
     result: Result<Subscription>,
 }
 
+enum FetchCompletion {
+    Imported { name: String, message: String },
+    Refreshed(String),
+}
+
 enum FetchKind {
     Import(String),
     Refresh(Source),
@@ -173,6 +183,7 @@ pub async fn run(
     requests: mpsc::Sender<core::Command>,
     runtime: mpsc::Sender<clash_api::Command>,
     events: mpsc::Sender<Event>,
+    attached: Option<Rendered>,
 ) -> Result<()> {
     let store_path = settings.data_dir.join("subscriptions.json");
     let store = Store::load(&store_path)?;
@@ -202,7 +213,7 @@ pub async fn run(
         library,
         profiles,
         active: None,
-        rendered: None,
+        rendered: attached,
         release: None,
         proxy: platform::SystemProxy::default(),
         requests,
@@ -214,6 +225,7 @@ pub async fn run(
     };
     if let Some(name) = selected {
         match manager.profiles.iter().position(|item| item.name == name) {
+            Some(_) if manager.rendered.is_some() => manager.active = Some(name),
             Some(index) => {
                 if let Err(error) = manager.activate(index).await {
                     manager.notice(Err(error)).await;
@@ -234,11 +246,17 @@ pub async fn run(
         tokio::select! {
             request = commands.recv() => {
                 let Some(request) = request else { break };
-                let busy = matches!(request, Command::ActivateProfile(_) | Command::EditorFinished |
-                    Command::ToggleTun | Command::ToggleLan | Command::CheckUpdate | Command::InstallUpdate |
-                    Command::Rollback);
-                if busy {
-                    manager.send(Event::Busy(true)).await;
+                let activity = match &request {
+                    Command::ImportSubscription { .. } => Some("Importing subscription…"),
+                    Command::ActivateProfile(_) | Command::EditorFinished => Some("Applying configuration…"),
+                    Command::ToggleTun | Command::ToggleLan => Some("Updating network settings…"),
+                    Command::CheckUpdate => Some("Checking for updates…"),
+                    Command::InstallUpdate => Some("Updating sing-box…"),
+                    Command::Rollback => Some("Rolling back configuration…"),
+                    _ => None,
+                };
+                if activity.is_some() {
+                    manager.send(Event::Busy(activity)).await;
                 }
                 match manager.dispatch(request).await {
                     Ok(Some(message)) => manager.notice(Ok(message)).await,
@@ -246,7 +264,7 @@ pub async fn run(
                     Ok(None) => {}
                 }
                 manager.snapshot().await;
-                manager.send(Event::Busy(!manager.fetches.is_empty())).await;
+                manager.report_fetches().await;
             }
             completion = manager.fetches.join_next(), if !manager.fetches.is_empty() => {
                 if let Some(completion) = completion {
@@ -254,8 +272,16 @@ pub async fn run(
                         .context("Subscription fetch task failed")
                         .and_then(|fetch| manager.complete_fetch(fetch));
                     manager.snapshot().await;
-                    manager.send(Event::Busy(!manager.fetches.is_empty())).await;
-                    manager.notice(result).await;
+                    match result {
+                        Ok(FetchCompletion::Imported { name, message }) => {
+                            let message = redact_log(&message, &manager.settings.preferences.api_secret);
+                            manager.send(Event::SubscriptionImported { name, message: message.clone() }).await;
+                            manager.log_notice(&format!("INFO {message}\n")).await;
+                        }
+                        Ok(FetchCompletion::Refreshed(message)) => manager.notice(Ok(message)).await,
+                        Err(error) => manager.notice(Err(error)).await,
+                    }
+                    manager.report_fetches().await;
                 }
             }
             _ = tick.tick() => {
@@ -269,7 +295,7 @@ pub async fn run(
                     }
                 }
                 if !manager.fetches.is_empty() {
-                    manager.send(Event::Busy(true)).await;
+                    manager.report_fetches().await;
                 }
             }
         }
@@ -594,20 +620,31 @@ impl Manager {
         Ok(())
     }
 
-    fn complete_fetch(&mut self, fetch: SubscriptionFetch) -> Result<String> {
+    async fn report_fetches(&self) {
+        self.send(Event::Busy(
+            (!self.fetches.is_empty()).then_some("Fetching subscriptions…"),
+        ))
+        .await;
+    }
+
+    fn complete_fetch(&mut self, fetch: SubscriptionFetch) -> Result<FetchCompletion> {
         match fetch.kind {
             FetchKind::Import(name) => fetch
                 .result
                 .and_then(|subscription| self.complete_import(subscription))
-                .with_context(|| format!("Could not import subscription {name}")),
-            FetchKind::Refresh(source) => self.complete_refresh(source, fetch.result?),
+                .with_context(|| format!("Could not import subscription {name}"))
+                .map(|message| FetchCompletion::Imported { name, message }),
+            FetchKind::Refresh(source) => self
+                .complete_refresh(source, fetch.result?)
+                .map(FetchCompletion::Refreshed),
         }
     }
 
     fn complete_import(&mut self, subscription: Subscription) -> Result<String> {
         let name = &subscription.name;
         let count = subscription.nodes.len();
-        let message = format!("Imported subscription {name} · {count} outbounds");
+        let label = if count == 1 { "node" } else { "nodes" };
+        let message = format!("Imported {name} · {count} {label}");
         let mut updated = self.store.clone();
         updated.insert_imported(subscription)?;
         self.persist(updated)?;
@@ -841,6 +878,7 @@ impl Manager {
             subscriptions,
             profiles,
             active_profile: self.active.clone(),
+            has_config: self.rendered.is_some() || self.settings.config_path.is_file(),
             data_dir: self.settings.data_dir.display().to_string(),
             mixed_port,
             api_port: preferences.api_port,
@@ -876,6 +914,11 @@ impl Manager {
             Ok(text) => format!("INFO {text}\n"),
             Err(text) => format!("ERROR {text}\n"),
         };
+        self.log_notice(&entry).await;
+        self.send(Event::Notice(result)).await;
+    }
+
+    async fn log_notice(&self, entry: &str) {
         let path = self.settings.data_dir.join("logs").join("boxtui.log");
         if let Ok(mut log) = OpenOptions::new()
             .create(true)
@@ -885,7 +928,6 @@ impl Manager {
         {
             let _ = log.write_all(entry.as_bytes()).await;
         }
-        self.send(Event::Notice(result)).await;
     }
 }
 
@@ -1046,7 +1088,7 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         });
-        let manager = tokio::spawn(run(settings, command_rx, requests, runtime, events));
+        let manager = tokio::spawn(run(settings, command_rx, requests, runtime, events, None));
         let import = |name: &str| Command::ImportSubscription {
             name: name.to_owned(),
             url: format!(" http://{address}/subscription?fixture-token=hidden "),
@@ -1069,11 +1111,9 @@ mod tests {
                 Event::Snapshot(snapshot) if !snapshot.subscriptions.is_empty() => {
                     imported = snapshot.subscriptions.into_iter().next();
                 }
-                Event::Notice(result) => {
-                    assert_eq!(
-                        result,
-                        Ok("Imported subscription Fixture source · 1 outbounds".into())
-                    );
+                Event::SubscriptionImported { name, message } => {
+                    assert_eq!(name, "Fixture source");
+                    assert_eq!(message, "Imported Fixture source · 1 node");
                     break;
                 }
                 _ => {}

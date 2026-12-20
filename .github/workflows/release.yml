@@ -57,7 +57,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: release-docs
-          sparse-checkout: README.md
+          sparse-checkout: |
+            /README.md
+            /assets/dashboard.png
+            /assets/proxies.png
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Prepare Rust
@@ -77,15 +80,15 @@ jobs:
         run: |
           cargo +stable build --release --locked --target "$RUST_TARGET"
           name="boxtui-$RELEASE_TAG-$PLATFORM"
-          mkdir -p "dist/$name"
+          mkdir -p "dist/$name/assets"
           binary="target/$RUST_TARGET/release/boxtui"
           "$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
-          readme=README.md
+          docs_dir=.
           if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
-            readme=release-docs/README.md
+            docs_dir=release-docs
           fi
-          cp "$binary" LICENSE "dist/$name/"
-          cp "$readme" "dist/$name/README.md"
+          cp "$binary" LICENSE "$docs_dir/README.md" "dist/$name/"
+          cp "$docs_dir/assets/dashboard.png" "$docs_dir/assets/proxies.png" "dist/$name/assets/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -119,10 +122,10 @@ jobs:
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
           Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#安装与启动)，或下载适合架构的压缩包，解压后运行 `boxtui`。
 
-          - 配置与订阅页按 `3` → `a`，分两步填写订阅名称和地址。支持粘贴长 URL，后台导入成功后立即显示节点数和流量信息。
-          - 配置与订阅页按 `A` 新建配置。
-          - 在仪表盘按 `u` 检查 sing-box 最新版，按 `U` 下载或更新。确认安装后会启动新版内核。
-          - 一键安装优先通过 v4.gh-proxy.org 下载脚本和发行包，校验后安装。内核下载加速可在设置页按 `M` 开启。
+          - 在支持 pidfd 的 Linux 和 WSL2 上，按 `q` 退出界面并保留 sing-box。使用同一数据目录启动 boxtui 即可重新接管内核。按 `Q` 停止内核并退出。
+          - 双栏焦点与快捷键提示随操作更新。窄屏仍可查看节点延迟、订阅余量和关键内核状态。顶栏显示校验、测速和更新进度。
+          - 配置与订阅页按 `3` → `a` 导入订阅。导入后显示节点数和下一步提示。留在原操作位置时，界面会定位到新订阅。
+          - 在仪表盘按 `u` 检查 sing-box 更新，按 `U` 下载或更新。设置页的 `M` 可切换内核下载加速。
           - 使用 `SHA256SUMS` 校验下载文件。压缩包内含使用说明和许可证。
           NOTES
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
