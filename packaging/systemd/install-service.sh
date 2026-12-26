@@ -38,8 +38,9 @@ check_root_owned() {
     # stat returns two numeric fields.
     # shellcheck disable=SC2086
     set -- $ownership
-    [ "$#" -eq 2 ] && [ "$1" -eq 0 ] && [ "$((0$2 & 022))" -eq 0 ] \
-        || fail 'trusted executable and installation paths must be root-owned and protected from group/other writes'
+    if [ "$#" -ne 2 ] || ! [ "$1" -eq 0 ] || [ "$((0$2 & 022))" -ne 0 ]; then
+        fail 'trusted executable and installation paths must be root-owned and protected from group/other writes'
+    fi
 }
 
 check_parent_chain() {
@@ -65,9 +66,9 @@ same_or_absent() {
 
 ensure_directory() {
     if [ -e "$1" ] || [ -L "$1" ]; then
-        [ -d "$1" ] && [ ! -L "$1" ] \
-            && [ "$(stat -c '%u:%g:%a' -- "$1")" = "$2:$3:$4" ] \
-            || fail "$1 must have owner UID $2, group GID $3 and mode $4"
+        if [ ! -d "$1" ] || [ -L "$1" ] || [ "$(stat -c '%u:%g:%a' -- "$1")" != "$2:$3:$4" ]; then
+            fail "$1 must have owner UID $2, group GID $3 and mode $4"
+        fi
     else
         install -d -o "$2" -g "$3" -m "$4" -- "$1"
     fi
@@ -94,7 +95,9 @@ while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h) usage; exit 0 ;;
         --core|--config|--operator)
-            [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1"
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                fail "missing value for $1"
+            fi
             case $1 in
                 --core) core=$2 ;;
                 --config) config=$2 ;;
@@ -105,7 +108,10 @@ while [ "$#" -gt 0 ]; do
         *) fail "unknown option: $1" ;;
     esac
 done
-[ -n "$core" ] && [ -n "$config" ] || { usage >&2; exit 1; }
+if [ -z "$core" ] || [ -z "$config" ]; then
+    usage >&2
+    exit 1
+fi
 [ "$(uname -s)" = Linux ] || fail 'systemd service installation requires Linux'
 [ "$(id -u)" -eq 0 ] || fail 'run with root privileges'
 for command in getent groupadd useradd usermod runuser flock systemctl; do
@@ -113,15 +119,21 @@ for command in getent groupadd useradd usermod runuser flock systemctl; do
 done
 case $core in /*) ;; *) fail '--core requires an absolute path' ;; esac
 core=$(readlink -e -- "$core") || fail 'sing-box executable does not exist'
-[ -f "$core" ] && [ -x "$core" ] || fail 'sing-box must be a regular executable'
+if [ ! -f "$core" ] || [ ! -x "$core" ]; then
+    fail 'sing-box must be a regular executable'
+fi
 check_parent_chain "${core%/*}"
 check_root_owned "$core"
 config=$(readlink -e -- "$config") || fail 'configuration does not exist'
-[ -f "$config" ] && [ -r "$config" ] || fail 'configuration must be a readable regular file'
+if [ ! -f "$config" ] || [ ! -r "$config" ]; then
+    fail 'configuration must be a readable regular file'
+fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 unit=$script_dir/$service.service
-[ -f "$unit" ] && [ ! -L "$unit" ] || fail "expected a regular unit file next to the installer"
+if [ ! -f "$unit" ] || [ -L "$unit" ]; then
+    fail 'expected a regular unit file next to the installer'
+fi
 
 if [ -n "$operator" ]; then
     case $operator in -*|*[!a-zA-Z0-9_.-]*) fail 'invalid operator account' ;; esac
@@ -159,8 +171,9 @@ fi
 uid=$(id -u "$service")
 home=$(getent passwd "$service" | cut -d: -f6)
 login=$(getent passwd "$service" | cut -d: -f7)
-[ "$uid" -gt 0 ] && [ "$(id -g "$service")" = "$gid" ] && [ "$home" = "$data_dir" ] \
-    || fail 'existing service account must have the dedicated group and data directory, and cannot be root'
+if ! [ "$uid" -gt 0 ] || [ "$(id -g "$service")" != "$gid" ] || [ "$home" != "$data_dir" ]; then
+    fail 'existing service account must have the dedicated group and data directory, and cannot be root'
+fi
 case $login in */nologin|*/false) ;; *) fail 'existing service account must have a non-login shell' ;; esac
 
 ensure_directory "$bin_dir" 0 0 755
