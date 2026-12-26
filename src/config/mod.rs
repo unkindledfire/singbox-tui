@@ -5,26 +5,40 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+mod compatibility;
+mod network;
 pub mod profiles;
+
+pub use compatibility::{KernelVersion, migration_warnings};
+pub use network::NetworkSettings;
 
 #[derive(Debug, Parser)]
 #[command(name = "boxtui", version, about = "sing-box 终端管理界面")]
 pub struct Cli {
     /// 使用指定目录保存应用设置和运行文件
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
 
     /// 选择一份原生 sing-box JSON 配置
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
     /// 指定 sing-box 可执行文件
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH")]
     pub sing_box: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+}
+
+#[derive(Clone, Copy, Debug, Subcommand)]
+pub enum CliCommand {
+    /// 只读检查内核、TUN、监听端口及系统环境
+    Doctor,
 }
 
 #[derive(Clone, Debug)]
@@ -47,12 +61,21 @@ pub struct Preferences {
     pub delay_url: String,
     pub refresh_seconds: u64,
     pub download_proxy: Option<String>,
+    pub bootstrap_proxy: Option<String>,
+    pub privacy_mask: bool,
     pub github_mirror: bool,
     pub allow_lan: bool,
     pub tun: bool,
     pub tun_stack: String,
     pub tun_mtu: u32,
     pub tun_auto_route: bool,
+    pub tun_auto_redirect: bool,
+    pub tun_addresses: Vec<String>,
+    pub tun_filter_ipv6: bool,
+    #[serde(skip_serializing_if = "network::RawNetwork::is_empty")]
+    pub(crate) raw_network: network::RawNetwork,
+    #[serde(skip)]
+    pub kernel_version: Option<KernelVersion>,
 }
 
 impl std::fmt::Debug for Preferences {
@@ -73,12 +96,19 @@ impl Default for Preferences {
             delay_url: "https://www.gstatic.com/generate_204".into(),
             refresh_seconds: 3,
             download_proxy: None,
+            bootstrap_proxy: None,
+            privacy_mask: false,
             github_mirror: false,
             allow_lan: false,
             tun: false,
             tun_stack: "system".into(),
             tun_mtu: 1500,
             tun_auto_route: true,
+            tun_auto_redirect: false,
+            tun_addresses: network::default_tun_addresses(),
+            tun_filter_ipv6: false,
+            raw_network: network::RawNetwork::default(),
+            kernel_version: None,
         }
     }
 }
@@ -164,7 +194,21 @@ pub fn load(cli: Cli) -> Result<Settings> {
     load_from(cli, &cwd, &SystemDirectories)
 }
 
+pub fn inspect(cli: Cli) -> Result<Settings> {
+    let cwd = env::current_dir().context("无法读取当前目录")?;
+    resolve_settings(cli, &cwd, &SystemDirectories, false)
+}
+
 fn load_from(cli: Cli, cwd: &Path, defaults: &impl DirectoryDefaults) -> Result<Settings> {
+    resolve_settings(cli, cwd, defaults, true)
+}
+
+fn resolve_settings(
+    cli: Cli,
+    cwd: &Path,
+    defaults: &impl DirectoryDefaults,
+    persist: bool,
+) -> Result<Settings> {
     let explicit_config = cli.config.is_some();
     let dirs = Directories::resolve(cli.data_dir.as_deref(), cwd, defaults)?;
     let path = dirs.settings.join("settings.toml");
@@ -199,12 +243,13 @@ fn load_from(cli: Cli, cwd: &Path, defaults: &impl DirectoryDefaults) -> Result<
         config_path = dirs.runtime.join("config.json");
     }
 
-    fs::create_dir_all(&dirs.runtime)
-        .with_context(|| format!("无法创建运行目录 {}", dirs.runtime.display()))?;
     file.preferences.validate()?;
-    if missing || kernel_changed || config_changed {
-        save(&path, &dirs.settings, &file)
-            .with_context(|| format!("无法保存 {}", path.display()))?;
+    if persist {
+        fs::create_dir_all(&dirs.runtime)
+            .with_context(|| format!("无法创建运行目录 {}", dirs.runtime.display()))?;
+        if missing || kernel_changed || config_changed {
+            save(&path, &file).with_context(|| format!("无法保存 {}", path.display()))?;
+        }
     }
 
     Ok(Settings {
@@ -220,14 +265,7 @@ fn load_from(cli: Cli, cwd: &Path, defaults: &impl DirectoryDefaults) -> Result<
 
 impl Preferences {
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.mixed_port != 0 && self.api_port != 0,
-            "Ports must be nonzero"
-        );
-        ensure!(
-            self.mixed_port != self.api_port,
-            "Mixed and API ports must be different"
-        );
+        self.network().validate()?;
         ensure!(
             (1..=300).contains(&self.refresh_seconds),
             "Refresh interval must be 1–300 seconds"
@@ -237,10 +275,18 @@ impl Preferences {
             matches!(url.scheme(), "http" | "https") && url.host().is_some(),
             "Delay URL must use HTTP or HTTPS"
         );
-        ensure!(
-            matches!(self.tun_stack.as_str(), "system" | "gvisor" | "mixed"),
-            "Invalid TUN stack"
-        );
+        if let Some(proxy) = &self.bootstrap_proxy {
+            let url = url::Url::parse(proxy)
+                .map_err(|_| anyhow::anyhow!("Invalid bootstrap proxy URL"))?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                    && url.host().is_some()
+                    && matches!(url.path(), "" | "/")
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "Bootstrap proxy must use an HTTP, HTTPS, SOCKS5 or SOCKS5H endpoint"
+            );
+        }
         ensure!(self.tun_mtu >= 1280, "TUN MTU must be at least 1280");
         Ok(())
     }
@@ -253,7 +299,7 @@ impl Settings {
     }
 
     pub fn reload(&mut self) -> Result<()> {
-        let file = self.read_file()?;
+        let mut file = self.read_file()?;
         file.preferences.validate()?;
         let directory = self
             .settings_path
@@ -272,35 +318,27 @@ impl Settings {
             .unwrap_or_else(|| self.runtime_dir.join("config.json"));
         self.sing_box = sing_box;
         self.config_path = config_path;
+        file.preferences.kernel_version = self.preferences.kernel_version;
         self.preferences = file.preferences;
         Ok(())
     }
 
     pub fn save_preferences(&self) -> Result<()> {
+        let (file, bytes) = self.preferences_update()?;
+        write_atomic(&file, &bytes)
+    }
+
+    pub fn preferences_update(&self) -> Result<(PathBuf, Vec<u8>)> {
         let mut file = self.read_file()?;
         self.preferences.validate()?;
         file.preferences = self.preferences.clone();
-        save(
-            &self.settings_path,
-            self.settings_path
-                .parent()
-                .context("Settings directory missing")?,
-            &file,
-        )
+        Ok((self.settings_path.clone(), settings_bytes(&file)?))
     }
 
-    pub fn save_kernel(&mut self, path: PathBuf) -> Result<()> {
+    pub fn kernel_update(&self, path: &Path) -> Result<(PathBuf, Vec<u8>)> {
         let mut file = self.read_file()?;
-        file.sing_box = Some(path.clone());
-        save(
-            &self.settings_path,
-            self.settings_path
-                .parent()
-                .context("Settings directory missing")?,
-            &file,
-        )?;
-        self.sing_box = Some(path);
-        Ok(())
+        file.sing_box = Some(path.to_owned());
+        Ok((self.settings_path.clone(), settings_bytes(&file)?))
     }
 }
 
@@ -309,6 +347,80 @@ fn parse_settings(text: &str) -> Result<SettingsFile> {
         let span = error.span().map(|span| span.start).unwrap_or_default();
         anyhow::anyhow!("Invalid settings.toml near byte {span}")
     })
+}
+
+pub fn parse_native_json(bytes: &[u8]) -> Result<serde_json::Value> {
+    if let Ok(config) = serde_json::from_slice(bytes) {
+        return Ok(config);
+    }
+    let mut normalized = bytes.to_vec();
+    normalize_jsonc(&mut normalized)?;
+    serde_json::from_slice(&normalized).map_err(|error| {
+        anyhow::anyhow!(
+            "Invalid JSON near line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+fn normalize_jsonc(bytes: &mut [u8]) -> Result<()> {
+    let mut index = 0;
+    let mut previous = b'{';
+    let mut trailing_comma = None;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'"' {
+            index += 1;
+            while let Some(&next) = bytes.get(index) {
+                index += if next == b'\\' { 2 } else { 1 };
+                if next == b'"' {
+                    break;
+                }
+            }
+            previous = byte;
+            trailing_comma = None;
+            continue;
+        }
+        let next = bytes.get(index + 1).copied();
+        if byte == b'/' && matches!(next, Some(b'/' | b'*')) {
+            let comment = &bytes[index + 2..];
+            let end = if next == Some(b'/') {
+                index
+                    + 2
+                    + comment
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                        .unwrap_or(comment.len())
+            } else {
+                index
+                    + 4
+                    + comment
+                        .windows(2)
+                        .position(|pair| pair == b"*/")
+                        .context("Unterminated JSON block comment")?
+            };
+            // Preserve line and column offsets for serde_json diagnostics.
+            for byte in &mut bytes[index..end] {
+                if !matches!(byte, b'\r' | b'\n') {
+                    *byte = b' ';
+                }
+            }
+            index = end;
+            continue;
+        }
+        if !byte.is_ascii_whitespace() {
+            if matches!(byte, b'}' | b']')
+                && let Some(comma) = trailing_comma
+            {
+                bytes[comma] = b' ';
+            }
+            trailing_comma =
+                (byte == b',' && !matches!(previous, b'{' | b'[' | b',' | b':')).then_some(index);
+            previous = byte;
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -356,26 +468,59 @@ fn apply_override(
     Ok(true)
 }
 
-fn save(path: &Path, directory: &Path, settings: &SettingsFile) -> Result<()> {
+fn save(path: &Path, settings: &SettingsFile) -> Result<()> {
+    write_atomic(path, &settings_bytes(settings)?)
+}
+
+fn settings_bytes(settings: &SettingsFile) -> Result<Vec<u8>> {
     let content = toml::to_string_pretty(settings)?;
-    fs::create_dir_all(directory)?;
-    let mut temporary = NamedTempFile::new_in(directory)?;
-    temporary.write_all(
+    Ok(format!(
+        "{}{content}",
         concat!(
             "# sing_box 默认从 PATH 探测，config_path 默认指向运行目录的 config.json。\n",
             "# 相对路径以本文件所在目录为基准。\n",
         )
-        .as_bytes(),
-    )?;
-    temporary.write_all(content.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
-    Ok(())
+    )
+    .into_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_jsonc_handles_comments_and_tail_commas_without_altering_strings() {
+        let config = parse_native_json(
+            br#"{
+            "inbounds": [{"tag":"literal ,] ,} \" quoted",}, /* edge */],
+            "mixed_port": 2080,
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(config["inbounds"][0]["tag"], "literal ,] ,} \" quoted");
+        assert_eq!(config["mixed_port"], 2080);
+        assert!(parse_native_json(b"[1,, ]").is_err());
+        assert!(parse_native_json(b"{,}").is_err());
+    }
+
+    #[test]
+    fn bootstrap_proxy_validates_endpoints_without_echoing_credentials() {
+        let mut preferences = Preferences {
+            bootstrap_proxy: Some("socks5h://private-login@proxy.invalid:1080".into()),
+            ..Preferences::default()
+        };
+        preferences.validate().unwrap();
+        for proxy in [
+            "ftp://private-login@proxy.invalid:1080",
+            "http://private-login@proxy.invalid/private-path",
+            "http://private-login@[not-an-address]",
+        ] {
+            preferences.bootstrap_proxy = Some(proxy.into());
+            let message = preferences.validate().unwrap_err().to_string();
+            assert!(message.to_ascii_lowercase().contains("bootstrap proxy"));
+            assert!(!message.contains("private-login"));
+        }
+    }
     use tempfile::tempdir;
 
     struct TestDirectories(PathBuf);

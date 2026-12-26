@@ -7,7 +7,10 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, Wrap},
 };
 
-use crate::core::{KernelState, NoticeLevel};
+use crate::{
+    core::{KernelState, NoticeLevel},
+    privacy,
+};
 
 use super::{
     app::{App, Hit, HitMap, Page, Toast, display_text},
@@ -23,6 +26,11 @@ const EXIT_KEYS: &str = if cfg!(target_os = "linux") {
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
+    app.hits.0.clear();
+    if area.width < 18 || area.height < 6 {
+        frame.render_widget(Line::raw(elide("Resize terminal", area.width)), area);
+        return;
+    }
     let footer_height = u16::from(area.height > 3);
     let [status, tabs, content, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -32,7 +40,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
     ])
     .areas(area);
 
-    app.hits.0.clear();
     draw_status(frame, status, app);
     draw_tabs(frame, tabs, app);
     let mut has_rows = false;
@@ -57,7 +64,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
         Page::Settings => manage::draw_settings(frame, content, &mut app.management),
     }
     if let Some(modal) = &app.management.modal {
-        manage::draw_modal(frame, content, modal);
+        manage::draw_modal(frame, content, modal, app.privacy_mask);
         return;
     }
     if let Some((message, _)) = &app.confirm {
@@ -77,7 +84,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     draw_footer(frame, footer, app, has_rows);
     if let Some(toast) = &app.toast {
-        draw_toast(frame, area, toast);
+        draw_toast(frame, area, toast, app.privacy_mask);
     }
 }
 
@@ -99,6 +106,19 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(" boxtui  ", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(name, Style::default().fg(color)),
     ];
+    if matches!(app.state, KernelState::Running { .. })
+        && app.runtime.health != Some(crate::clash_api::Health::Online)
+        && let Some((health, color)) = app.runtime.health_label()
+    {
+        let health = format!(" │ {health}");
+        let available = area.width.saturating_sub(status_width(&segments));
+        if available > 3 {
+            segments.push(Span::styled(
+                elide(&health, available),
+                Style::default().fg(color),
+            ));
+        }
+    }
     let data = &app.management.snapshot;
     let mut network = Vec::with_capacity(3);
     if let Some(mode) = app.runtime.mode {
@@ -110,11 +130,16 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if data.lan && !network.is_empty() {
         network.push("LAN".into());
     }
+    if app.privacy_mask {
+        network.push("Privacy".into());
+    }
 
+    let test_progress = app.runtime.latency_status();
     let activity = app
         .checking_config
         .then_some("Checking configuration…")
         .or(app.management.busy)
+        .or(test_progress.as_deref())
         .or(app.runtime.busy);
     let available = area.width.saturating_sub(status_width(&segments));
     let mut separator = "  │  ";
@@ -154,6 +179,7 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
     let rates = if area.width >= 100
         && matches!(app.state, KernelState::Running { .. })
+        && !app.runtime.stale()
         && fits_status(&segments, &rates, area.width)
     {
         rates
@@ -167,6 +193,7 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .unwrap_or_default()
         .to_string_lossy();
     let profile = display_text(data.active_profile.as_deref().unwrap_or(&config_name));
+    let profile = privacy::display(&profile, app.privacy_mask);
     let prefix = "  │  ";
     let available = width.saturating_sub(status_width(&segments) + prefix.cell_width());
     if !profile.is_empty() && available >= 8 {
@@ -294,6 +321,12 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         detail("Version", app.version.as_deref().unwrap_or("Unavailable")),
     ];
     if let KernelState::Running { since, .. } = app.state {
+        if let Some((health, color)) = app.runtime.health_label() {
+            details.push(detail(
+                "Clash API",
+                Span::styled(health, Style::default().fg(color)),
+            ));
+        }
         let seconds = since.elapsed().as_secs();
         let elapsed = format!(
             "{:02}:{:02}:{:02}",
@@ -333,7 +366,11 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
     details.push(detail(
         "Config",
-        display_text(&app.config_path.to_string_lossy()),
+        privacy::display(
+            &display_text(&app.config_path.to_string_lossy()),
+            app.privacy_mask,
+        )
+        .into_owned(),
     ));
     let (kernel, network, traffic, quotas) = if area.width >= 58 && area.height >= 9 {
         let [left, right] =
@@ -432,13 +469,16 @@ fn draw_log_entries(
 ) {
     let inner = panel(frame, area, title);
     let horizontal = app.logs.horizontal;
+    let privacy_mask = app.privacy_mask;
     let entries = app.logs.visible(inner.height);
     let lines = if entries.is_empty() {
-        vec![Line::raw(if app.logs.query.is_empty() {
-            "No kernel output"
-        } else {
-            "No matching output"
-        })]
+        vec![Line::raw(
+            if app.logs.query.is_empty() && app.logs.level.is_none() {
+                "No kernel output"
+            } else {
+                "No matching output"
+            },
+        )]
     } else {
         entries
             .into_iter()
@@ -451,7 +491,7 @@ fn draw_log_entries(
                 Line::from(vec![
                     Span::styled(entry.label.as_str(), Style::default().fg(color)),
                     Span::raw("  "),
-                    Span::raw(&entry.text),
+                    Span::raw(entry.display(privacy_mask)),
                 ])
             })
             .collect()
@@ -475,14 +515,22 @@ fn active_search(app: &App) -> Option<&str> {
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, has_rows: bool) {
     let style = Style::default().fg(Color::Gray);
     if let Some(query) = active_search(app) {
-        let keys = "Enter Apply  Esc Clear";
+        let keys = if area.width >= 34 {
+            "Enter Apply  Esc Clear"
+        } else {
+            "Esc Clear"
+        };
         let [hints, input] = Layout::horizontal([
             Constraint::Length(keys.cell_width() + 2),
             Constraint::Min(0),
         ])
         .areas(area);
         frame.render_widget(Line::raw(keys).style(style), hints);
-        let query = format!("/{}▏", display_text(query));
+        let query = if app.privacy_mask && !query.is_empty() {
+            format!("/{}▏", privacy::HIDDEN)
+        } else {
+            format!("/{}▏", display_text(query))
+        };
         let offset = query.cell_width().saturating_sub(input.width);
         frame.render_widget(
             Paragraph::new(query).style(style).scroll((0, offset)),
@@ -497,6 +545,14 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, has_rows: bool) {
         Page::Logs => &app.logs.query,
         _ => "",
     };
+    let kernel_action = if matches!(
+        app.state,
+        KernelState::Running { .. } | KernelState::Starting
+    ) {
+        "x Stop"
+    } else {
+        "s Start"
+    };
     let actions: String = match app.page {
         Page::Proxies => {
             let focus = if app.runtime.proxies.focus_nodes {
@@ -504,12 +560,19 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, has_rows: bool) {
             } else {
                 "→/Enter Nodes  ↑/↓ Move"
             };
-            let actions = match (has_rows, app.runtime.proxies.focus_nodes) {
-                (true, true) => "  Enter Select  t/T Test  s Sort",
-                (true, false) => "  t/T Test",
-                (false, _) => "",
+            let single = if app.runtime.proxies.focus_nodes && has_rows {
+                "  Enter Select  t Test  s Sort"
+            } else if has_rows {
+                "  t Test"
+            } else {
+                ""
             };
-            format!("{focus}{actions}  / Search  R Refresh")
+            let group = if app.runtime.has_proxy_group_nodes() {
+                "  T Group"
+            } else {
+                ""
+            };
+            format!("{focus}{single}{group}  / Search  R Refresh")
         }
         Page::Connections => {
             let pause = if app.runtime.connections.paused {
@@ -517,34 +580,49 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, has_rows: bool) {
             } else {
                 "Pause"
             };
-            let actions = if has_rows {
-                "s Sort  x/X Disconnect  "
+            let can_disconnect_filtered = app.runtime.connections.can_disconnect_filtered();
+            let selected = match (has_rows, can_disconnect_filtered, area.width < 92) {
+                (true, true, true) => "s Sort  x Close  ",
+                (true, _, _) => "s Sort  x Disconnect  ",
+                _ => "",
+            };
+            let filtered = if can_disconnect_filtered {
+                "D Filtered  "
             } else {
                 ""
             };
-            format!("{actions}Space {pause}  / Search")
+            format!("{selected}{filtered}X All  Space {pause}  / Search")
         }
         Page::Profiles if app.management.focus_profiles => {
             "← Subscriptions  Enter Apply  A New profile  e Edit  p Preview".into()
         }
         Page::Profiles => "→ Profiles  a Add subscription  r Refresh  Space Toggle  e Edit".into(),
         Page::Rules => "a Routing/rule sets  d DNS  n Inbounds  R Refresh".into(),
-        Page::Settings => "e Edit settings  M Mirror  u Check  U Download".into(),
-        Page::Dashboard if area.width < 74 => format!("{EXIT_KEYS}  s Start  v Check  U Download"),
+        Page::Settings => "n Network  e Edit settings  M Mirror  u/U Check/download".into(),
+        Page::Dashboard if area.width < 74 => {
+            format!("{EXIT_KEYS}  {kernel_action}  U Download  F2 Doctor")
+        }
         Page::Dashboard => {
-            format!("{EXIT_KEYS}  s Start  x Stop  r Restart  v Check  m Mode")
+            format!("{EXIT_KEYS}  {kernel_action}  v Check  U Download  F2 Doctor  F8 Mask")
         }
-        Page::Logs => "d/i/w/e Levels  Space Pause  / Search  E Export".into(),
+        Page::Logs => "d/i/w/e Levels  Space Pause  / Search  E Export  C Copy".into(),
     };
-    let text = if filter.is_empty() {
-        format!("{actions}  ? Help")
+    let help = "  ? Help";
+    let clear = if filter.is_empty() {
+        ""
+    } else if actions.cell_width() + "Esc Clear filter  ".cell_width() + help.cell_width()
+        > area.width
+    {
+        "Esc Clear  "
     } else {
-        let clear = format!("Esc Clear filter  {actions}");
-        if (clear.cell_width() + "  ? Help".cell_width()) <= area.width {
-            format!("{clear}  ? Help")
-        } else {
-            clear
-        }
+        "Esc Clear filter  "
+    };
+    let actions = format!("{clear}{actions}");
+    let text = if area.width >= 24 {
+        let width = area.width.saturating_sub(help.cell_width());
+        format!("{}{help}", elide(&actions, width))
+    } else {
+        elide(&actions, area.width)
     };
     frame.render_widget(Line::raw(text).style(style), area);
 }
@@ -623,13 +701,13 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
             "a / d / n       Edit routing / DNS / inbounds\nR               Refresh runtime rules\ns / x / r       Start / Stop / Restart kernel"
         }
         Page::Connections => {
-            "s               Sort by traffic or age\nSpace           Pause or resume updates\nx / X           Disconnect selected / all\n/ / Esc         Search / Clear filter\nr               Restart kernel"
+            "s               Sort by rate, traffic, age, rule or host\nSpace           Pause or resume updates\nx / D / X       Disconnect selected / filtered / all\n/ / Esc         Search / Clear filter\nr               Restart kernel"
         }
         Page::Logs => {
-            "d / i / w / e   Toggle debug / info / warning / error\nSpace           Pause or resume following\n← / →           Scroll horizontally\n/ / Esc         Search / Clear filter\nE               Export visible filter\ns / x / r       Start / Stop / Restart kernel"
+            "d / i / w / e   Toggle debug / info / warning / error\nSpace           Pause or resume following\n← / →           Scroll horizontally\n/ / Esc         Search / Clear filter\nE / C           Export / copy matching log entries\ns / x / r       Start / Stop / Restart kernel"
         }
         Page::Settings => {
-            "e / M           Edit settings / Toggle download mirror\nu / U           Check / download sing-box\n← / →           Scroll horizontally\ns / x / r       Start / Stop / Restart kernel"
+            "n               Edit network settings\ne / M           Edit settings / Toggle download mirror\nu / U           Check / download sing-box\n← / →           Scroll horizontally\ns / x / r       Start / Stop / Restart kernel"
         }
     };
     let exits = if cfg!(target_os = "linux") {
@@ -637,17 +715,17 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         "q / Q / Ctrl+C  Stop sing-box and exit"
     };
-    let height = 8 + (exits.lines().count() + keys.lines().count()) as u16;
+    let height = 9 + (exits.lines().count() + keys.lines().count()) as u16;
     let popup = centered(area, 62, height);
     frame.render_widget(Clear, popup);
     let inner = panel(frame, popup, " Shortcuts ");
     frame.render_widget(
-        Paragraph::new(format!("? / Esc         Close help\n1–6 / 0         Open page / Settings\nTab / h / l     Switch tab\n↑↓ / j/k / g/G  Move / Jump\nv               Check configuration\n{exits}\n\n{keys}")),
+        Paragraph::new(format!("? / Esc         Close help\n1–6 / 0         Open page / Settings\nTab / h / l     Switch tab\n↑↓ / j/k / g/G  Move / Jump\nv               Check configuration\nF2 / F8         Diagnostics / Privacy mask\n{exits}\n\n{keys}")),
         inner,
     );
 }
 
-fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast) {
+fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, privacy_mask: bool) {
     let (label, color) = match toast.level {
         NoticeLevel::Info => (" Notice ", Color::LightBlue),
         NoticeLevel::Warning => (" Warning ", Color::Yellow),
@@ -658,7 +736,8 @@ fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast) {
     if width < 4 || max_rows == 0 || toast.text.is_empty() {
         return;
     }
-    let lines = toast_lines(&toast.text, width - 2, max_rows);
+    let text = privacy::display(&toast.text, privacy_mask);
+    let lines = toast_lines(&text, width - 2, max_rows);
     let height = lines.len() as u16 + 2;
     let popup = Rect::new(
         area.right() - width,
@@ -777,6 +856,40 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_marks_previous_samples_during_reconnect() {
+        use crate::clash_api::{Event, Health, Traffic};
+
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::new("config.json".into());
+            app.state = KernelState::Running {
+                pid: 123,
+                since: std::time::Instant::now(),
+                attached: true,
+            };
+            app.runtime_event(Event::Reset { controller: true });
+            app.runtime_event(Event::Health(Health::Online));
+            app.runtime_event(Event::Traffic(Traffic { up: 21, down: 8 }));
+            app.runtime_event(Event::Health(Health::Reconnecting));
+
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(row(terminal.backend().buffer(), 0).contains("Reconnecting..."));
+            assert!(
+                (2..height)
+                    .any(|y| row(terminal.backend().buffer(), y).contains("Traffic · stale"))
+            );
+
+            app.runtime_event(Event::Health(Health::Unauthorized));
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(row(terminal.backend().buffer(), 0).contains("API unauthorized"));
+
+            app.runtime_event(Event::Health(Health::Online));
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(!(0..height).any(|y| row(terminal.backend().buffer(), y).contains("stale")));
+        }
+    }
+
+    #[test]
     fn focus_changes_move_the_border_and_expose_the_correct_action() {
         for (width, height) in [(80, 24), (120, 36)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -863,10 +976,10 @@ mod tests {
             assert!(footer.contains("q6?▏"), "{footer}");
             press(&mut app, KeyCode::Enter);
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            assert!(row(terminal.backend().buffer(), 23).contains("Esc Clear filter"));
+            assert!(row(terminal.backend().buffer(), 23).contains("Esc Clear"));
             press(&mut app, KeyCode::Esc);
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            assert!(!row(terminal.backend().buffer(), 23).contains("Esc Clear filter"));
+            assert!(!row(terminal.backend().buffer(), 23).contains("Esc Clear"));
         }
     }
 
@@ -911,6 +1024,76 @@ mod tests {
         assert_eq!(elide(text, 4), "日e\u{301}…");
         assert_eq!(elide(text, 6), "日e\u{301}👩‍💻…");
         assert_eq!(column(text, 5), "日e\u{301}… ");
+    }
+
+    #[test]
+    fn privacy_masks_previously_received_log_and_toast_at_both_sizes() {
+        use crate::core::{Event, LogStream};
+
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::new("config.json".into());
+            app.page = Page::Logs;
+            app.event(Event::Log(
+                LogStream::Stdout,
+                "connecting to example.test".into(),
+            ));
+            app.notify(
+                NoticeLevel::Warning,
+                "could not reach https://private.example/path".into(),
+            );
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let before = (0..height)
+                .map(|y| row(terminal.backend().buffer(), y))
+                .collect::<String>();
+            assert!(before.contains("example.test"));
+            assert!(before.contains("private.example"));
+
+            app.set_privacy(true);
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let after = (0..height)
+                .map(|y| row(terminal.backend().buffer(), y))
+                .collect::<String>();
+            assert!(after.contains("Privacy"));
+            assert!(after.contains("connecting to [hidden]"));
+            assert!(!after.contains("example.test"));
+            assert!(!after.contains("private.example"));
+        }
+    }
+
+    #[test]
+    fn dashboard_footer_keeps_context_and_shortcuts_at_eighty_columns() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = App::new("config.json".into());
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let stopped = row(terminal.backend().buffer(), 23);
+        assert!(stopped.contains("s Start"), "{stopped}");
+        app.state = KernelState::Running {
+            pid: 17,
+            since: std::time::Instant::now(),
+            attached: false,
+        };
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let running = row(terminal.backend().buffer(), 23);
+        for key in ["x Stop", "F2 Doctor", "F8 Mask", "? Help"] {
+            assert!(running.contains(key), "{running}");
+        }
+    }
+
+    #[test]
+    fn every_page_resizes_through_tiny_terminal_dimensions() {
+        for page in Page::ALL {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut app = App::new("config.json".into());
+            app.page = page;
+            for (width, height) in [(80, 24), (12, 4), (1, 1), (120, 36), (24, 8)] {
+                terminal.backend_mut().resize(width, height);
+                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                if width <= 12 {
+                    assert!(app.hits.0.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

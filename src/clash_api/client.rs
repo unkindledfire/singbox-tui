@@ -1,6 +1,6 @@
-use std::{net::IpAddr, time::Duration};
+use std::{fmt, net::IpAddr, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use reqwest::{
     Method, Response, StatusCode,
@@ -9,7 +9,10 @@ use reqwest::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::time;
+use tokio::{
+    sync::{mpsc, watch},
+    time,
+};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
@@ -21,10 +24,48 @@ use url::{Host, Url};
 use super::model::{
     ConfigResponse, DelayResponse, Group, Mode, ProxiesResponse, Rule, RulesResponse,
 };
+use super::{Event, FEED_COUNT, FIRST_RETRY, Feed, Health, MAX_RETRY};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const DELAY_TIMEOUT_MS: u64 = 5000;
 const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOG_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_LOG_EVENTS_PER_SECOND: usize = 64;
+
+#[derive(Debug)]
+struct HttpStatus(StatusCode);
+
+impl fmt::Display for HttpStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+fn authorization_status(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
+pub(super) fn failure_health(error: &anyhow::Error) -> Health {
+    if error
+        .downcast_ref::<HttpStatus>()
+        .is_some_and(|status| authorization_status(status.0))
+    {
+        Health::Unauthorized
+    } else {
+        Health::Reconnecting
+    }
+}
+
+pub(super) fn is_delay_timeout(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<HttpStatus>().is_some_and(|status| {
+        matches!(
+            status.0,
+            StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT
+        )
+    })
+}
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -33,6 +74,10 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub async fn readiness(&self) -> Result<()> {
+        Client::new(self.clone())?.mode().await.map(drop)
+    }
+
     pub fn from_config(config: &Value) -> Result<Option<Self>> {
         let Some(api) = config.pointer("/experimental/clash_api") else {
             return Ok(None);
@@ -109,6 +154,17 @@ impl Endpoint {
             .pop_if_empty()
             .extend(segments);
         Ok(url)
+    }
+
+    fn redact_secret(&self, message: &mut String) {
+        if let Some(secret) = self
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.to_str().ok()?.strip_prefix("Bearer "))
+            && message.contains(secret)
+        {
+            *message = message.replace(secret, "…");
+        }
     }
 }
 
@@ -236,29 +292,40 @@ impl Client {
             .map_err(|error| error.without_url())
             .context(action)?;
         if !response.status().is_success() {
-            bail!("{action}: HTTP {}", response.status());
+            return Err(anyhow::Error::new(HttpStatus(response.status())).context(action));
         }
         Ok(response)
     }
 
-    pub(super) async fn watch<T: DeserializeOwned, E>(
+    pub(super) async fn watch<T: DeserializeOwned>(
         &self,
-        resource: &str,
-        query: &[(&str, &str)],
-        optional: bool,
-        idle: Option<Duration>,
-        emit: impl Fn(T) -> E,
-        events: &tokio::sync::mpsc::Sender<E>,
+        feed: Feed,
+        frequency: Duration,
+        emit: impl Fn(T) -> Event,
+        events: &mpsc::Sender<Event>,
+        feeds: &watch::Sender<[Health; FEED_COUNT]>,
     ) {
-        let Ok(mut url) = self.endpoint.url(&[resource]) else {
+        let Ok(mut url) = self.endpoint.url(&[feed.path()]) else {
             return;
         };
         url.set_scheme("ws").expect("controller URL uses HTTP");
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
-        let mut retry = Duration::from_millis(300);
-        let max_retry = Duration::from_secs(8);
+        let idle = match feed {
+            Feed::Connections => {
+                url.query_pairs_mut()
+                    .append_pair("interval", &frequency.as_millis().to_string());
+                Some(frequency.saturating_mul(3).max(Duration::from_secs(10)))
+            }
+            Feed::Logs => {
+                url.query_pairs_mut().append_pair("level", "debug");
+                None
+            }
+            Feed::Traffic | Feed::Memory => {
+                Some(frequency.saturating_mul(3).max(Duration::from_secs(10)))
+            }
+        };
+        let mut retry = FIRST_RETRY;
+        let mut log_budget = LogBudget::new();
+        let mut messages = 0;
         loop {
             let Ok(mut request) = url.as_str().into_client_request() else {
                 return;
@@ -274,28 +341,72 @@ impl Client {
                 connect_async_with_config(request, Some(config), false),
             )
             .await;
-            match connected {
+            let failure = match connected {
                 Ok(Ok((mut stream, _))) => {
-                    while let Some(Ok(message)) = match idle {
-                        Some(timeout) => time::timeout(timeout, stream.next()).await.ok().flatten(),
+                    if matches!(feed, Feed::Logs | Feed::Memory) {
+                        set_feed(feeds, feed, Health::Online);
+                    }
+                    let since = time::Instant::now();
+                    let mut deadline = idle.map(|timeout| since + timeout);
+                    while let Some(Ok(message)) = match deadline {
+                        Some(deadline) => time::timeout_at(deadline, stream.next())
+                            .await
+                            .ok()
+                            .flatten(),
                         None => stream.next().await,
                     } {
-                        let data = match message {
-                            Message::Text(text) => serde_json::from_slice(text.as_bytes()),
-                            Message::Binary(bytes) => serde_json::from_slice(&bytes),
+                        messages += 1;
+                        if messages == 32 {
+                            messages = 0;
+                            tokio::task::yield_now().await;
+                        }
+                        if events.is_closed() {
+                            return;
+                        }
+                        let bytes = match &message {
+                            Message::Text(text) => text.as_bytes(),
+                            Message::Binary(bytes) => bytes.as_ref(),
                             Message::Close(_) => break,
                             _ => continue,
                         };
-                        if let Ok(data) = data {
-                            retry = Duration::from_millis(300);
-                            if events.send(emit(data)).await.is_err() {
-                                return;
+                        // Reserve channel space for status and requested operations.
+                        let reserve = events.max_capacity() / 8;
+                        if matches!(feed, Feed::Logs)
+                            && (bytes.len() > MAX_LOG_MESSAGE_BYTES
+                                || events.capacity() <= reserve
+                                || !log_budget.allow())
+                        {
+                            log_budget.omit();
+                            continue;
+                        }
+                        if let Ok(data) = serde_json::from_slice(bytes) {
+                            deadline = idle.map(|timeout| time::Instant::now() + timeout);
+                            retry = FIRST_RETRY;
+                            set_feed(feeds, feed, Health::Online);
+                            if events.capacity() <= reserve {
+                                continue;
                             }
+                            let mut event = emit(data);
+                            if let Event::Log(log) = &mut event {
+                                self.endpoint.redact_secret(&mut log.payload);
+                                if log_budget.omitted > 0 && events.capacity() > reserve + 1 {
+                                    let omitted = std::mem::take(&mut log_budget.omitted);
+                                    let _ = events.try_send(Event::Log(super::Log {
+                                        level: "warning".into(),
+                                        payload: format!("{omitted} live log messages skipped"),
+                                    }));
+                                }
+                            }
+                            let _ = events.try_send(event);
                         }
                     }
+                    if since.elapsed() >= Duration::from_secs(2) {
+                        retry = FIRST_RETRY;
+                    }
+                    Health::Reconnecting
                 }
                 Ok(Err(SocketError::Http(response)))
-                    if optional
+                    if matches!(feed, Feed::Memory)
                         && matches!(
                             response.status(),
                             StatusCode::NOT_FOUND
@@ -305,14 +416,59 @@ impl Client {
                 {
                     return;
                 }
-                _ => {}
-            }
+                Ok(Err(SocketError::Http(response))) if authorization_status(response.status()) => {
+                    Health::Unauthorized
+                }
+                _ => Health::Reconnecting,
+            };
+            set_feed(feeds, feed, failure);
             tokio::select! {
                 _ = time::sleep(retry) => {}
                 _ = events.closed() => return,
             }
-            retry = retry.saturating_mul(2).min(max_retry);
+            retry = retry.saturating_mul(2).min(MAX_RETRY);
         }
+    }
+}
+
+fn set_feed(feeds: &watch::Sender<[Health; FEED_COUNT]>, feed: Feed, health: Health) {
+    feeds.send_if_modified(|current| {
+        let state = &mut current[feed as usize];
+        let changed = *state != health;
+        *state = health;
+        changed
+    });
+}
+
+struct LogBudget {
+    window: time::Instant,
+    emitted: usize,
+    omitted: u64,
+}
+
+impl LogBudget {
+    fn new() -> Self {
+        Self {
+            window: time::Instant::now(),
+            emitted: 0,
+            omitted: 0,
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        if self.window.elapsed() >= Duration::from_secs(1) {
+            self.window = time::Instant::now();
+            self.emitted = 0;
+        }
+        if self.emitted >= MAX_LOG_EVENTS_PER_SECOND {
+            return false;
+        }
+        self.emitted += 1;
+        true
+    }
+
+    fn omit(&mut self) {
+        self.omitted = self.omitted.saturating_add(1);
     }
 }
 

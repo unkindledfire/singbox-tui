@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "boxtui"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -138,7 +138,6 @@ dependencies = [
  "dirs",
  "flate2",
  "futures-util",
- "json-strip-comments",
  "libc",
  "percent-encoding",
  "ratatui",
@@ -941,15 +940,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "json-strip-comments"
-version = "3.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6da542c53c54a5df6dc91dff7dab9f196fd5f860162694782525290c58f1de9"
-dependencies = [
- "memchr",
 ]
 
 [[package]]

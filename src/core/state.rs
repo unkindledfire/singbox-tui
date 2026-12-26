@@ -20,7 +20,7 @@ const STATE_FILE: &str = "core_state.json";
 const LOCK_FILE: &str = "core.lock";
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct CoreState {
     pub identity: Identity,
     pub executable: PathBuf,
@@ -107,6 +107,13 @@ impl RuntimeLock {
                 Err(error).context("locking sing-box runtime")
             }
         }
+    }
+}
+
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        // Release the lock even if a concurrent fork briefly inherited the file description.
+        let _ = self._file.unlock();
     }
 }
 
@@ -483,17 +490,54 @@ mod tests {
         }
     }
 
+    fn spawn_fixture(command: &mut Command) -> TestChild {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match command.spawn() {
+                Ok(child) => return TestChild(child),
+                // A concurrent fork can briefly retain a copy of the fixture's write descriptor.
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ETXTBSY)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => panic!("launching fixture executable: {error}"),
+            }
+        }
+    }
+
+    fn wait_for_fixture(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !path.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn launch(runtime: &Path) -> (TestChild, PathBuf, PathBuf) {
         let executable = runtime.join("sing-box");
         let config = runtime.join("run config.json");
-        fs::write(&executable, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        fs::write(
+            &executable,
+            "#!/bin/sh
+: >ready
+while :; do :; done
+",
+        )
+        .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let child = Command::new(&executable)
-            .args(["run", "-c"])
-            .arg(&config)
-            .spawn()
-            .unwrap();
-        (TestChild(child), executable, config)
+        let child = spawn_fixture(
+            Command::new(&executable)
+                .args(["run", "-c"])
+                .arg(&config)
+                .current_dir(runtime),
+        );
+        wait_for_fixture(&runtime.join("ready"));
+        (child, executable, config)
     }
 
     #[test]
@@ -588,14 +632,20 @@ mod tests {
         let config = runtime.path().join("run config.json");
         fs::copy("/bin/sh", &executable).unwrap();
         // /bin/sh treats `run` as its script filename and passes -c and the configuration path to it.
-        fs::write(runtime.path().join("run"), "while :; do :; done\n").unwrap();
-        let child = Command::new(&executable)
-            .args(["run", "-c"])
-            .arg(&config)
-            .current_dir(runtime.path())
-            .spawn()
-            .unwrap();
-        let child = TestChild(child);
+        fs::write(
+            runtime.path().join("run"),
+            ": >ready
+while :; do :; done
+",
+        )
+        .unwrap();
+        let child = spawn_fixture(
+            Command::new(&executable)
+                .args(["run", "-c"])
+                .arg(&config)
+                .current_dir(runtime.path()),
+        );
+        wait_for_fixture(&runtime.path().join("ready"));
         let identity = Identity::capture(child.0.id(), &executable, &config).unwrap();
         fs::remove_file(&executable).unwrap();
         fs::copy("/bin/sh", &executable).unwrap();
@@ -615,19 +665,37 @@ mod tests {
         fs::write(runtime.join("run"), ": >ready\nwhile :; do :; done\n").unwrap();
         fs::write(&launcher, "#!/bin/sh\nexec \"$PWD/sing-box\" \"$@\"\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let child = Command::new(&launcher)
+        let mut command = Command::new(&launcher);
+        command
             .args(["run", "-c"])
             .arg(&config)
-            .current_dir(runtime)
-            .spawn()
-            .unwrap();
-        let child = TestChild(child);
+            .env("LC_ALL", "C")
+            .stderr(std::process::Stdio::piped())
+            .current_dir(runtime);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !ready.exists() {
-            assert!(std::time::Instant::now() < deadline, "wrapper did not exec");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
+        let child = 'launch: loop {
+            let mut child = spawn_fixture(&mut command);
+            while !ready.is_file() {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    let stderr = child.0.stderr.take().unwrap();
+                    let message = io::read_to_string(stderr).unwrap();
+                    if status.code() == Some(126)
+                        && message.contains("Text file busy")
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue 'launch;
+                    }
+                    panic!("wrapper fixture exited ({status}): {message}");
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "wrapper fixture did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            break child;
+        };
         let identity = Identity::capture(child.0.id(), &launcher, &config).unwrap();
         assert_eq!(
             identity.executable.path,

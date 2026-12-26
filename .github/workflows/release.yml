@@ -33,15 +33,18 @@ jobs:
           - runner: ubuntu-24.04
             platform: linux-x86_64
             target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
             target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
     defaults:
       run:
         shell: bash
     env:
       RUST_TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
+      DEB_ARCH: ${{ matrix.deb_arch }}
       CARGO_TERM_COLOR: always
     steps:
       - name: Verify release tag format
@@ -58,42 +61,73 @@ jobs:
           ref: ${{ github.sha }}
           path: release-docs
           sparse-checkout: |
+            /LICENSE
             /README.md
             /assets/dashboard.png
             /assets/proxies.png
+            /packaging/deb/
+            /packaging/systemd/
+            /tests/deb-lifecycle.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Prepare Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target "$RUST_TARGET"
-          rustc +stable --version
       - name: Verify package version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           test "v$version" = "$RELEASE_TAG"
-      - name: Lint and test
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build and package against the Debian 12 GNU baseline
         run: |
-          cargo +stable fmt --check
-          cargo +stable clippy --locked --target "$RUST_TARGET" --all-targets -- -D warnings
-          cargo +stable test --locked --target "$RUST_TARGET"
-      - name: Build and package
-        run: |
-          cargo +stable build --release --locked --target "$RUST_TARGET"
-          name="boxtui-$RELEASE_TAG-$PLATFORM"
-          mkdir -p "dist/$name/assets"
-          binary="target/$RUST_TARGET/release/boxtui"
-          "$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
-          docs_dir=.
+          docs=.
           if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
-            docs_dir=release-docs
+            docs="release-docs"
           fi
-          cp "$binary" LICENSE "$docs_dir/README.md" "dist/$name/"
-          cp "$docs_dir/assets/dashboard.png" "$docs_dir/assets/proxies.png" "dist/$name/assets/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          docker run --rm --volume "$PWD:/workspace" --workdir /workspace \
+            --env RUST_TARGET --env PLATFORM --env DEB_ARCH --env RELEASE_TAG \
+            --env CARGO_TERM_COLOR --env "DOCS=$docs" \
+            --env "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
+            rust:1-bookworm bash -euo pipefail -c '
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.36"
+              test "$(dpkg --print-architecture)" = "$DEB_ARCH"
+              rustup component add clippy rustfmt
+              rustc --version
+              cargo fmt --check
+              cargo clippy --locked --target "$RUST_TARGET" --all-targets -- -D warnings
+              cargo test --locked --target "$RUST_TARGET"
+              cargo build --release --locked --target "$RUST_TARGET"
+
+              name="boxtui-$RELEASE_TAG-$PLATFORM"
+              binary="target/$RUST_TARGET/release/boxtui"
+              "$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
+              mkdir -p "dist/$name/assets"
+              cp "$binary" "$DOCS/LICENSE" "$DOCS/README.md" "dist/$name/"
+              cp "$DOCS/assets/dashboard.png" "$DOCS/assets/proxies.png" "dist/$name/assets/"
+              if test -d "$DOCS/packaging/systemd"; then
+                mkdir -p "dist/$name/packaging/systemd"
+                cp "$DOCS/packaging/systemd/install-service.sh" \
+                  "$DOCS/packaging/systemd/boxtui-core.service" "dist/$name/packaging/systemd/"
+              fi
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+              bash "$DOCS/packaging/deb/build.sh" "$binary" "${RELEASE_TAG#v}" "$DEB_ARCH" dist "$DOCS"
+            '
+      - name: Test archive and package lifecycle on Debian 12 and 13
+        run: |
+          docs=.
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+            docs="release-docs"
+          fi
+          for release in 12 13; do
+            docker run --rm --network none --volume "$PWD:/workspace:ro" --workdir /workspace \
+              --env BOXTUI_DISPOSABLE_DEBIAN=1 "debian:$release-slim" bash "$docs/tests/deb-lifecycle.sh" \
+              "dist/boxtui-$RELEASE_TAG-$PLATFORM.tar.gz" \
+              "dist/boxtui_${RELEASE_TAG#v}_$DEB_ARCH.deb" \
+              "${RELEASE_TAG#v}" "$DEB_ARCH" "$release"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}
-          path: dist/boxtui-${{ env.RELEASE_TAG }}-${{ matrix.platform }}.tar.gz
+          path: |
+            dist/boxtui-${{ env.RELEASE_TAG }}-${{ matrix.platform }}.tar.gz
+            dist/boxtui_${{ env.PACKAGE_VERSION }}_${{ matrix.deb_arch }}.deb
           if-no-files-found: error
 
   publish:
@@ -111,23 +145,31 @@ jobs:
       - name: Generate SHA-256 checksums
         working-directory: dist
         run: |
-          for package in linux-x86_64.tar.gz linux-aarch64.tar.gz; do
-            test -s "boxtui-$RELEASE_TAG-$package" || exit 1
+          packages=(
+            "boxtui-$RELEASE_TAG-linux-x86_64.tar.gz"
+            "boxtui-$RELEASE_TAG-linux-aarch64.tar.gz"
+            "boxtui_${RELEASE_TAG#v}_amd64.deb"
+            "boxtui_${RELEASE_TAG#v}_arm64.deb"
+          )
+          for package in "${packages[@]}"; do
+            test -s "$package" || exit 1
           done
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- "${packages[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#安装与启动)，或下载适合架构的压缩包，解压后运行 `boxtui`。
+          Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#安装与升级)，或下载对应架构的压缩包。Debian 12/13 可在下载后用 `sudo apt install ./boxtui_<版本>_<架构>.deb` 安装，随后运行 `boxtui`。
 
-          - 在支持 pidfd 的 Linux 和 WSL2 上，按 `q` 退出界面并保留 sing-box。使用同一数据目录启动 boxtui 即可重新接管内核。按 `Q` 停止内核并退出。
-          - 双栏焦点与快捷键提示随操作更新。窄屏仍可查看节点延迟、订阅余量和关键内核状态。顶栏显示校验、测速和更新进度。
-          - 配置与订阅页按 `3` → `a` 导入订阅。导入后显示节点数和下一步提示。留在原操作位置时，界面会定位到新订阅。
-          - 在仪表盘按 `u` 检查 sing-box 更新，按 `U` 下载或更新。设置页的 `M` 可切换内核下载加速。
-          - 使用 `SHA256SUMS` 校验下载文件。压缩包内含使用说明和许可证。
+          - amd64 与 arm64 均提供 GNU/Linux 压缩包和 `.deb`。本次产物通过 Debian 12/13 的启动和包生命周期检查。
+          - 使用 `sha256sum -c --ignore-missing SHA256SUMS` 校验本地下载文件。
+          - 在界面按 `?` 查看当前版本的快捷键。安装与配置说明随包提供。
           NOTES
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "boxtui $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" \
-            dist/*.tar.gz dist/SHA256SUMS
+            "dist/boxtui-$RELEASE_TAG-linux-x86_64.tar.gz" \
+            "dist/boxtui-$RELEASE_TAG-linux-aarch64.tar.gz" \
+            "dist/boxtui_${RELEASE_TAG#v}_amd64.deb" \
+            "dist/boxtui_${RELEASE_TAG#v}_arm64.deb" dist/SHA256SUMS

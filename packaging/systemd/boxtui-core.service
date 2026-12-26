@@ -1,0 +1,37 @@
+[Unit]
+Description=Independent sing-box service for boxtui installations
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=boxtui-core
+Group=boxtui-core
+WorkingDirectory=/var/lib/boxtui-core
+StateDirectory=boxtui-core
+StateDirectoryMode=0750
+UMask=0027
+ExecStartPre=/usr/local/libexec/boxtui-core/sing-box check -D /var/lib/boxtui-core -c /etc/boxtui-core/config.json
+ExecStart=/usr/local/libexec/boxtui-core/sing-box run -D /var/lib/boxtui-core -c /etc/boxtui-core/config.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+KillMode=control-group
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+
+[Install]
+WantedBy=multi-user.target

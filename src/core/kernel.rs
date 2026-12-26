@@ -14,7 +14,7 @@ use tokio::{
 
 use super::process::Process;
 use crate::config::profiles::Rendered;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::config::write_atomic;
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -32,7 +32,6 @@ fn snapshot_file(runtime: &Path) -> std::io::Result<NamedTempFile> {
         .tempfile_in(runtime)
 }
 
-#[cfg(target_os = "linux")]
 pub fn is_snapshot(path: &Path, runtime: &Path) -> bool {
     path.parent() == Some(runtime)
         && path
@@ -71,6 +70,27 @@ pub struct Output {
     pub stderr: String,
 }
 
+impl Output {
+    pub(super) fn has_deprecations(&self) -> bool {
+        self.stderr
+            .lines()
+            .chain(self.stdout.lines())
+            .any(|line| line.to_ascii_lowercase().contains("deprecat"))
+    }
+
+    pub(super) fn failure_summary(&self) -> Option<&str> {
+        let lines = || self.stderr.lines().chain(self.stdout.lines());
+        lines()
+            .find(|line| line.to_ascii_lowercase().contains("fatal"))
+            .or_else(|| {
+                lines().find(|line| {
+                    !line.trim().is_empty() && !line.to_ascii_lowercase().contains("deprecat")
+                })
+            })
+            .map(|line| &line[..line.floor_char_boundary(line.len().min(1024))])
+    }
+}
+
 impl Prepared {
     #[cfg(target_os = "linux")]
     pub fn attach(executable: PathBuf, working_dir: PathBuf, path: PathBuf) -> Result<Self> {
@@ -83,12 +103,10 @@ impl Prepared {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub fn executable(&self) -> &Path {
         &self.executable
     }
 
-    #[cfg(target_os = "linux")]
     pub fn path(&self) -> &Path {
         &self.config
     }
@@ -124,16 +142,19 @@ impl Prepared {
             .unwrap_or_default()
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn can_reload(&self, next: &Self) -> bool {
         self.executable == next.executable && self.working_dir == next.working_dir
     }
 
-    #[cfg(unix)]
-    pub fn write_for_reload(&self, bytes: &[u8]) -> Result<()> {
-        write_atomic(&self.config, bytes)
+    #[cfg(target_os = "linux")]
+    pub async fn write_for_reload(&self, bytes: &[u8]) -> Result<()> {
+        let path = self.config.to_path_buf();
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await?
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn endpoint(&self) -> Result<Option<crate::clash_api::Endpoint>> {
         let bytes = fs::read(&self.config).await?;
         match read_native_json(&bytes) {
@@ -163,12 +184,7 @@ impl Prepared {
 }
 
 pub(super) fn read_native_json(bytes: &[u8]) -> Option<serde_json::Value> {
-    if let Ok(config) = serde_json::from_slice(bytes) {
-        return Some(config);
-    }
-    let mut normalized = bytes.to_vec();
-    json_strip_comments::strip_slice(&mut normalized).ok()?;
-    serde_json::from_slice(&normalized).ok()
+    crate::config::parse_native_json(bytes).ok()
 }
 
 pub fn resolve_executable(custom: Option<&Path>) -> Result<PathBuf> {
@@ -181,7 +197,9 @@ pub fn resolve_executable(custom: Option<&Path>) -> Result<PathBuf> {
 }
 
 pub async fn version(custom: Option<&Path>) -> Result<String> {
-    let executable = resolve_executable(custom)?;
+    let custom = custom.map(Path::to_path_buf);
+    let executable =
+        tokio::task::spawn_blocking(move || resolve_executable(custom.as_deref())).await??;
     let mut command = Command::new(executable);
     command.arg("version");
     let output = output(command, VERSION_TIMEOUT)
@@ -204,7 +222,9 @@ pub async fn version(custom: Option<&Path>) -> Result<String> {
 }
 
 pub async fn validate(input: &Input) -> Result<Validation> {
-    let executable = resolve_executable(input.executable.as_deref())?;
+    let custom = input.executable.clone();
+    let executable =
+        tokio::task::spawn_blocking(move || resolve_executable(custom.as_deref())).await??;
     let working_dir = match &input.working_dir {
         Some(directory) => directory.clone(),
         None => input
@@ -227,13 +247,21 @@ pub async fn validate(input: &Input) -> Result<Validation> {
 }
 
 pub async fn validate_rendered(input: &Input, rendered: &Rendered) -> Result<Validation> {
-    let config = snapshot_file(&input.runtime)?;
-    let mut writer = fs::File::from_std(config.reopen()?);
+    let runtime = input.runtime.clone();
+    let custom = input.executable.clone();
+    let (executable, config, writer) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let executable = resolve_executable(custom.as_deref())?;
+        let config = snapshot_file(&runtime)?;
+        let writer = config.reopen()?;
+        Ok((executable, config, writer))
+    })
+    .await??;
+    let mut writer = fs::File::from_std(writer);
     writer.write_all(&rendered.bytes).await?;
     writer.flush().await?;
     drop(writer);
     let prepared = Prepared {
-        executable: resolve_executable(input.executable.as_deref())?,
+        executable,
         working_dir: rendered.working_dir.clone(),
         config: config.into_temp_path(),
     };
@@ -294,15 +322,21 @@ async fn snapshot(source: &Path, runtime: &Path) -> Result<NamedTempFile> {
         bail!("configuration must be a regular file");
     }
     let mut source = fs::File::open(source).await?;
-    let snapshot = snapshot_file(runtime)?;
-    let mut writer = fs::File::from_std(snapshot.reopen()?);
+    let runtime = runtime.to_path_buf();
+    let (snapshot, writer) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let snapshot = snapshot_file(&runtime)?;
+        let writer = snapshot.reopen()?;
+        Ok((snapshot, writer))
+    })
+    .await??;
+    let mut writer = fs::File::from_std(writer);
     tokio::io::copy(&mut source, &mut writer).await?;
     writer.flush().await?;
     Ok(snapshot)
 }
 
 async fn output(mut command: Command, timeout: Duration) -> Result<Output> {
-    let mut process = Process::spawn(&mut command)?;
+    let mut process = tokio::task::spawn_blocking(move || Process::spawn(&mut command)).await??;
     let (stdout, stderr) = process.pipes()?;
     time::timeout(timeout, async {
         let (status, stdout, stderr) =
@@ -339,6 +373,32 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_deprecations_and_prefers_fatal_check_output() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let warning = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: String::new(),
+            stderr: "WARN legacy field is deprecated".into(),
+        };
+        assert!(warning.has_deprecations());
+        assert!(warning.status.success());
+        assert_eq!(warning.failure_summary(), None);
+
+        let failure = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stderr: "WARN legacy field is deprecated
+FATAL invalid route field"
+                .into(),
+            ..warning
+        };
+        assert!(failure.has_deprecations());
+        assert!(!failure.status.success());
+        assert_eq!(failure.failure_summary(), Some("FATAL invalid route field"));
+    }
 
     #[test]
     fn native_metadata_accepts_comments_and_preserves_strings() {

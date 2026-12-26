@@ -1,13 +1,14 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
-    sync::LazyLock,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{
     fs::OpenOptions,
     io::AsyncWriteExt,
@@ -19,7 +20,7 @@ use tokio::{
 use crate::{
     clash_api,
     config::{
-        Settings,
+        NetworkSettings, Settings,
         profiles::{self, Entry, Library, Rendered},
         write_atomic,
     },
@@ -49,6 +50,10 @@ pub enum Command {
     EditorFailed(String),
     ToggleLan,
     ToggleTun,
+    SetNetwork(String),
+    Diagnose,
+    ExportDiagnostic(String),
+    TogglePrivacy,
     ToggleSystemProxy,
     ToggleGithubMirror,
     CheckUpdate,
@@ -71,6 +76,7 @@ pub enum Event {
         index: Option<usize>,
     },
     Preview(String),
+    Diagnostic(String),
     EditFile(PathBuf),
 }
 
@@ -93,6 +99,8 @@ pub struct Snapshot {
     pub local_nodes: usize,
     pub release: Option<String>,
     pub github_mirror: bool,
+    pub network: NetworkSettings,
+    pub privacy_mask: bool,
 }
 
 pub struct SubscriptionSummary {
@@ -102,6 +110,8 @@ pub struct SubscriptionSummary {
     pub used: u64,
     pub total: Option<u64>,
     pub expire: Option<u64>,
+    pub updated_at: Option<u64>,
+    pub needs_validation: bool,
 }
 
 pub struct ProfileSummary {
@@ -112,12 +122,12 @@ pub struct ProfileSummary {
 
 struct Manager {
     settings: Settings,
-    store: Store,
+    store: Arc<Store>,
     store_path: PathBuf,
     library: Library,
     profiles: Vec<Entry>,
     active: Option<String>,
-    rendered: Option<Rendered>,
+    rendered: Option<Arc<Rendered>>,
     release: Option<platform::Release>,
     proxy: platform::SystemProxy,
     requests: mpsc::Sender<core::Command>,
@@ -125,7 +135,10 @@ struct Manager {
     events: mpsc::Sender<Event>,
     editor: Option<Editing>,
     fetches: JoinSet<SubscriptionFetch>,
+    diagnostics: JoinSet<Result<String>>,
     refresh_times: HashMap<String, Instant>,
+    pending: HashMap<String, PendingFetch>,
+    next_fetch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -142,69 +155,63 @@ struct SubscriptionFetch {
 enum FetchCompletion {
     Imported { name: String, message: String },
     Refreshed(String),
+    Superseded,
 }
 
 enum FetchKind {
-    Import(String),
-    Refresh(Source),
+    Import { name: String, auto_prefix: bool },
+    Existing { name: String, pending: PendingFetch },
 }
 
-#[derive(PartialEq, Eq)]
-struct Source {
-    name: String,
-    url: String,
-    user_agent: Option<String>,
-    proxy: Option<String>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingFetch {
+    generation: u64,
+    editing: bool,
 }
 
-impl From<&Subscription> for Source {
-    fn from(subscription: &Subscription) -> Self {
-        Self {
-            name: subscription.name.clone(),
-            url: subscription.url.clone(),
-            user_agent: subscription.user_agent.clone(),
-            proxy: subscription.proxy.clone(),
-        }
-    }
-}
-
-impl Source {
-    fn matches(&self, item: &Subscription) -> bool {
-        self.name == item.name
-            && self.url == item.url
-            && self.user_agent == item.user_agent
-            && self.proxy == item.proxy
-    }
+async fn background<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("Management worker failed")?
 }
 
 pub async fn run(
-    settings: Settings,
+    mut settings: Settings,
     mut commands: mpsc::Receiver<Command>,
     requests: mpsc::Sender<core::Command>,
     runtime: mpsc::Sender<clash_api::Command>,
     events: mpsc::Sender<Event>,
     attached: Option<Rendered>,
+    mut restored: mpsc::UnboundedReceiver<Rendered>,
 ) -> Result<()> {
-    let store_path = settings.data_dir.join("subscriptions.json");
-    let store = Store::load(&store_path)?;
-    let library = Library::new(&settings.data_dir);
-    library.init()?;
-    std::fs::create_dir_all(settings.data_dir.join("logs"))?;
-    let mut profiles = library.list()?;
-    let mut selected = if settings.explicit_config {
-        None
-    } else {
-        library.active()?
-    };
-    if selected.is_none()
-        && !settings.config_path.try_exists()?
-        && profiles.is_empty()
-        && !settings.explicit_config
-    {
-        library.create("Default")?;
-        profiles = library.list()?;
-        selected = Some("Default".into());
-    }
+    resolve_kernel_version(&mut settings).await;
+    let directories = settings.clone();
+    let (store_path, store, library, profiles, selected) = background(move || {
+        let store_path = directories.data_dir.join("subscriptions.json");
+        let store = Store::load(&store_path)?;
+        let library = Library::new(&directories.data_dir);
+        library.init()?;
+        std::fs::create_dir_all(directories.data_dir.join("logs"))?;
+        let mut profiles = library.list()?;
+        let mut selected = if directories.explicit_config {
+            None
+        } else {
+            library.active()?
+        };
+        if selected.is_none()
+            && !directories.config_path.try_exists()?
+            && profiles.is_empty()
+            && !directories.explicit_config
+        {
+            library.create("Default")?;
+            profiles = library.list()?;
+            selected = Some("Default".into());
+        }
+        Ok((store_path, Arc::new(store), library, profiles, selected))
+    })
+    .await?;
 
     let mut manager = Manager {
         settings,
@@ -213,7 +220,7 @@ pub async fn run(
         library,
         profiles,
         active: None,
-        rendered: attached,
+        rendered: attached.map(Arc::new),
         release: None,
         proxy: platform::SystemProxy::default(),
         requests,
@@ -221,9 +228,17 @@ pub async fn run(
         events,
         editor: None,
         fetches: JoinSet::new(),
+        diagnostics: JoinSet::new(),
         refresh_times: HashMap::new(),
+        pending: HashMap::new(),
+        next_fetch: 0,
     };
-    if let Some(name) = selected {
+    if let Ok(rendered) = restored.try_recv() {
+        let rendered = newest_config(rendered, &mut restored);
+        if let Err(error) = manager.configuration_restored(rendered).await {
+            manager.notice(Err(error)).await;
+        }
+    } else if let Some(name) = selected {
         match manager.profiles.iter().position(|item| item.name == name) {
             Some(_) if manager.rendered.is_some() => manager.active = Some(name),
             Some(index) => {
@@ -242,14 +257,26 @@ pub async fn run(
 
     let mut tick = time::interval(Duration::from_secs(15));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut configuration_events_open = true;
     loop {
         tokio::select! {
+            biased;
+            recovered = restored.recv(), if configuration_events_open => {
+                configuration_events_open = recovered.is_some();
+                if let Some(rendered) = recovered {
+                    let rendered = newest_config(rendered, &mut restored);
+                    if let Err(error) = manager.configuration_restored(rendered).await {
+                        manager.notice(Err(error)).await;
+                    }
+                    manager.snapshot().await;
+                }
+            }
             request = commands.recv() => {
                 let Some(request) = request else { break };
                 let activity = match &request {
                     Command::ImportSubscription { .. } => Some("Importing subscription…"),
                     Command::ActivateProfile(_) | Command::EditorFinished => Some("Applying configuration…"),
-                    Command::ToggleTun | Command::ToggleLan => Some("Updating network settings…"),
+                    Command::ToggleTun | Command::ToggleLan | Command::SetNetwork(_) => Some("Updating network settings…"),
                     Command::CheckUpdate => Some("Checking for updates…"),
                     Command::InstallUpdate => Some("Updating sing-box…"),
                     Command::Rollback => Some("Rolling back configuration…"),
@@ -266,19 +293,30 @@ pub async fn run(
                 manager.snapshot().await;
                 manager.report_fetches().await;
             }
+            completion = manager.diagnostics.join_next(), if !manager.diagnostics.is_empty() => {
+                if let Some(result) = completion {
+                    let report = result.context("Diagnostic task failed")
+                        .and_then(|result| result)
+                        .unwrap_or_else(|error| format!("Environment check failed\n\n{error:#}"));
+                    let report = manager.redact_output(report).await;
+                    manager.send(Event::Diagnostic(report)).await;
+                }
+                manager.report_fetches().await;
+            }
             completion = manager.fetches.join_next(), if !manager.fetches.is_empty() => {
                 if let Some(completion) = completion {
-                    let result = completion
-                        .context("Subscription fetch task failed")
-                        .and_then(|fetch| manager.complete_fetch(fetch));
+                    let result = match completion.context("Subscription fetch task failed") {
+                        Ok(fetch) => manager.complete_fetch(fetch).await,
+                        Err(error) => Err(error),
+                    };
                     manager.snapshot().await;
                     match result {
                         Ok(FetchCompletion::Imported { name, message }) => {
-                            let message = redact_log(&message, &manager.settings.preferences.api_secret);
-                            manager.send(Event::SubscriptionImported { name, message: message.clone() }).await;
-                            manager.log_notice(&format!("INFO {message}\n")).await;
+                            let message = manager.record_notice("INFO", message).await;
+                            manager.send(Event::SubscriptionImported { name, message }).await;
                         }
                         Ok(FetchCompletion::Refreshed(message)) => manager.notice(Ok(message)).await,
+                        Ok(FetchCompletion::Superseded) => {}
                         Err(error) => manager.notice(Err(error)).await,
                     }
                     manager.report_fetches().await;
@@ -290,8 +328,11 @@ pub async fn run(
                         break;
                     }
                     let name = &manager.subscription(index)?.name;
-                    if manager.refresh_times.get(name).is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
-                        manager.refresh(index)?;
+                    if !manager.pending.contains_key(name)
+                        && manager.refresh_times.get(name).is_none_or(|time| time.elapsed() >= Duration::from_secs(60))
+                        && let Err(error) = manager.refresh(index)
+                    {
+                        manager.notice(Err(error)).await;
                     }
                 }
                 if !manager.fetches.is_empty() {
@@ -318,31 +359,28 @@ impl Manager {
             Command::SaveSubscription { index, text } => {
                 let form: SubscriptionForm = toml::from_str(&text)
                     .map_err(|_| anyhow::anyhow!("Invalid subscription TOML"))?;
-                let mut updated = self.store.clone();
-                updated.upsert(index, form.into())?;
-                self.persist(updated)?;
-                if let Some(index) = index.or_else(|| self.store.subscriptions.len().checked_sub(1))
-                    && self.subscription(index)?.enabled
-                    && let Err(error) = self.refresh(index)
-                {
-                    self.notice(Err(error)).await;
+                if self.save_subscription(index, form.into()).await? {
+                    return Ok(None);
                 }
                 "Subscription saved".into()
             }
             Command::RemoveSubscription(index) => {
-                let mut updated = self.store.clone();
-                updated.remove(index)?;
-                self.persist(updated)?;
+                let name = self.subscription(index)?.name.clone();
+                self.edit_store(move |updated| updated.remove(index))
+                    .await?;
+                self.pending.remove(&name);
+                self.refresh_times.remove(&name);
                 "Subscription removed".into()
             }
             Command::ToggleSubscription(index) => {
-                let mut updated = self.store.clone();
-                let subscription = updated
-                    .subscriptions
-                    .get_mut(index)
-                    .context("Subscription is missing")?;
-                subscription.enabled = !subscription.enabled;
-                self.persist(updated)?;
+                let name = self.subscription(index)?.name.clone();
+                self.edit_store(move |updated| {
+                    let subscription = &mut updated.subscriptions[index];
+                    subscription.enabled = !subscription.enabled;
+                    Ok(())
+                })
+                .await?;
+                self.pending.remove(&name);
                 "Subscription updated".into()
             }
             Command::RefreshSubscription(index) => {
@@ -350,14 +388,18 @@ impl Manager {
                 return Ok(None);
             }
             Command::ImportLocal(text) => {
-                let mut updated = self.store.clone();
-                let count = updated.import_local(&text)?;
-                self.persist(updated)?;
+                let count = self
+                    .edit_store(move |updated| updated.import_local(&text))
+                    .await?;
                 format!("Imported {count} local outbounds")
             }
             Command::CreateProfile(name) => {
-                self.library.create(&name)?;
-                self.profiles = self.library.list()?;
+                let library = Library::new(&self.settings.data_dir);
+                self.profiles = background(move || {
+                    library.create(&name)?;
+                    library.list()
+                })
+                .await?;
                 "Profile created".into()
             }
             Command::EditProfile(index) => {
@@ -366,10 +408,13 @@ impl Manager {
                 return Ok(None);
             }
             Command::EditRaw(index) => {
-                let entry = self.entry(index)?;
-                let file = entry
-                    .raw_path(&entry.read()?)
-                    .context("This profile has no raw_config")?;
+                let entry = self.owned_entry(index)?;
+                let file = background(move || {
+                    entry
+                        .raw_path(&entry.read()?)
+                        .context("This profile has no raw_config")
+                })
+                .await?;
                 self.edit(file, Editing::Config).await;
                 return Ok(None);
             }
@@ -378,19 +423,28 @@ impl Manager {
                 "Profile applied".into()
             }
             Command::RemoveProfile(index) => {
-                let entry = self.entry(index)?;
+                let entry = self.owned_entry(index)?;
                 ensure!(
                     self.active.as_deref() != Some(&entry.name),
                     "Switch away from the active profile first"
                 );
-                std::fs::remove_file(&entry.path)?;
-                self.profiles = self.library.list()?;
+                let library = Library::new(&self.settings.data_dir);
+                self.profiles = background(move || {
+                    std::fs::remove_file(&entry.path)?;
+                    library.list()
+                })
+                .await?;
                 "Profile removed".into()
             }
             Command::Preview => {
-                let rendered = self.render_active()?;
-                self.send(Event::Preview(profiles::redact_config(&rendered.bytes)?))
-                    .await;
+                let rendered = self.render_active().await?;
+                let text = background(move || profiles::redact_config(&rendered.bytes)).await?;
+                let text = if self.settings.preferences.privacy_mask {
+                    self.redact_output(text).await
+                } else {
+                    text
+                };
+                self.send(Event::Preview(text)).await;
                 return Ok(None);
             }
             Command::EditTemplate(template) => {
@@ -424,21 +478,66 @@ impl Manager {
                 self.toggle_network(false).await?;
                 "TUN setting applied".into()
             }
+            Command::SetNetwork(text) => {
+                let next = toml::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("Invalid network settings TOML"))?;
+                self.apply_network(next).await?;
+                "Network settings applied".into()
+            }
+            Command::Diagnose => {
+                ensure!(
+                    self.diagnostics.is_empty(),
+                    "An environment check is running"
+                );
+                let settings = self.settings.clone();
+                self.diagnostics
+                    .spawn(async move { Ok(crate::doctor::diagnose(settings).await?.to_string()) });
+                return Ok(None);
+            }
+            Command::ExportDiagnostic(text) => self.export_text(text, "doctor").await?,
+            Command::TogglePrivacy => {
+                let mut settings = self.settings.clone();
+                let enabled = !settings.preferences.privacy_mask;
+                settings.preferences.privacy_mask = enabled;
+                self.settings = background(move || {
+                    settings
+                        .save_preferences()
+                        .context("Saving privacy preference")?;
+                    Ok(settings)
+                })
+                .await?;
+                if enabled {
+                    "Privacy mask enabled".into()
+                } else {
+                    "Privacy mask disabled".into()
+                }
+            }
             Command::ToggleSystemProxy => {
-                let (mixed_port, _, _) = self.network();
-                if let Some(commands) = self.proxy.set(mixed_port, !self.proxy.enabled())? {
+                let mixed_port = self.network().await.mixed_port;
+                let mut proxy = std::mem::take(&mut self.proxy);
+                let (proxy, result) = background(move || {
+                    let result = proxy.set(mixed_port, !proxy.enabled());
+                    Ok((proxy, result))
+                })
+                .await?;
+                self.proxy = proxy;
+                if let Some(commands) = result? {
                     self.send(Event::Preview(commands)).await;
                     return Ok(Some("Shell proxy commands generated".into()));
                 }
                 "System proxy setting updated".into()
             }
             Command::ToggleGithubMirror => {
-                let enabled = !self.settings.preferences.github_mirror;
-                self.settings.preferences.github_mirror = enabled;
-                if let Err(error) = self.settings.save_preferences() {
-                    self.settings.preferences.github_mirror = !enabled;
-                    return Err(error.context("Saving GitHub download mirror preference"));
-                }
+                let mut settings = self.settings.clone();
+                let enabled = !settings.preferences.github_mirror;
+                settings.preferences.github_mirror = enabled;
+                self.settings = background(move || {
+                    settings
+                        .save_preferences()
+                        .context("Saving GitHub download mirror preference")?;
+                    Ok(settings)
+                })
+                .await?;
                 if enabled {
                     "Enabled v4.gh-proxy.org for sing-box downloads".into()
                 } else {
@@ -454,7 +553,7 @@ impl Manager {
                 let directory = self.settings.data_dir.join("bin");
                 let path = release.install_path(&directory);
                 let path = if self.settings.sing_box.as_deref() == Some(path.as_path())
-                    && path.try_exists()?
+                    && tokio::fs::try_exists(&path).await?
                 {
                     path
                 } else {
@@ -473,8 +572,22 @@ impl Manager {
                     )
                     .await?
                 };
-                core::verify_kernel(&path).await?;
-                let initial_profile = self.initial_kernel_profile()?;
+                let version = core::executable_version(Some(&path)).await?;
+                let mut next = self.settings.clone();
+                next.preferences.kernel_version = crate::config::KernelVersion::parse(&version);
+                let initial_profile = self.initial_kernel_profile(&next).await?;
+                let settings = self.settings.clone();
+                let next_path = path.clone();
+                let initial_name = initial_profile.as_ref().map(|(name, _)| name.clone());
+                let updates = background(move || {
+                    let mut updates = vec![file_update(settings.kernel_update(&next_path)?)];
+                    if let Some(name) = initial_name {
+                        let library = Library::new(&settings.data_dir);
+                        updates.push(file_update(library.selection_update(Some(&name))?));
+                    }
+                    Ok(updates)
+                })
+                .await?;
                 self.notice(Ok(format!("Starting sing-box {}…", release.version)))
                     .await;
                 let (reply, result) = oneshot::channel();
@@ -482,23 +595,22 @@ impl Manager {
                     .send(core::Command::ActivateExecutable {
                         path: path.clone(),
                         config: initial_profile.as_ref().map(|(_, config)| config.clone()),
+                        updates,
                         reply,
                     })
                     .await?;
                 result.await.context("Kernel controller disconnected")??;
 
-                let saved_kernel = self.settings.save_kernel(path.clone());
-                self.settings.sing_box = Some(path);
-                let saved_profile = if let Some((name, config)) = initial_profile {
-                    let saved = self.library.select(Some(&name));
+                next.sing_box = Some(path);
+                self.settings = next;
+                if let Some((name, config)) = initial_profile {
                     self.active = Some(name);
-                    self.rendered = Some(config);
-                    saved
-                } else {
-                    Ok(())
-                };
-                saved_kernel.context("sing-box is running, but its path could not be saved")?;
-                saved_profile.context("sing-box is running, but the profile could not be saved")?;
+                    self.rendered = Some(Arc::new(config));
+                }
+                if self.promote_pending().await && self.active.is_some() {
+                    let rendered = self.render_active().await?;
+                    self.apply(rendered, Vec::new()).await?;
+                }
                 format!(
                     "Kernel installed and running (sing-box {})",
                     release.version
@@ -508,24 +620,61 @@ impl Manager {
                 let (reply, result) = oneshot::channel();
                 self.requests.send(core::Command::Rollback(reply)).await?;
                 result.await.context("Kernel controller disconnected")??;
-                self.rendered = None;
-                self.active = None;
-                self.library.select(None)?;
-                self.settings.config_path = self.settings.runtime_dir.join("config.json");
+
                 "Previous configuration restored".into()
             }
-            Command::ExportLogs(text) => {
-                let path = self
-                    .settings
-                    .data_dir
-                    .join("logs")
-                    .join(format!("kernel-{}.log", unix_now()));
-                let text = redact_log(&text, &self.settings.preferences.api_secret);
-                write_atomic(&path, text.as_bytes())?;
-                format!("Exported {}", path.display())
-            }
+            Command::ExportLogs(text) => self.export_text(text, "kernel").await?,
         };
         Ok(Some(message))
+    }
+
+    async fn export_text(&self, text: String, kind: &'static str) -> Result<String> {
+        let path = self
+            .settings
+            .data_dir
+            .join("logs")
+            .join(format!("{kind}-{}.log", unix_now()));
+        let text = self.redact_output(text).await;
+        background(move || {
+            write_atomic(&path, text.as_bytes())?;
+            Ok(format!("Exported {}", path.display()))
+        })
+        .await
+    }
+
+    async fn redact_output(&self, mut text: String) -> String {
+        let preferences = &self.settings.preferences;
+        let configured = preferences.api_secret.clone();
+        let rendered = self.rendered.clone();
+        let path = self.settings.config_path.clone();
+        let mask = preferences.privacy_mask;
+        let urls: Vec<_> = self
+            .store
+            .subscriptions
+            .iter()
+            .flat_map(|source| [Some(source.url.clone()), source.proxy.clone()])
+            .flatten()
+            .filter(|url| !url.is_empty())
+            .collect();
+        background(move || {
+            for url in urls {
+                text = text.replace(&url, "[redacted]");
+            }
+            let native = match rendered {
+                Some(rendered) => crate::config::parse_native_json(&rendered.bytes).ok(),
+                None => std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| crate::config::parse_native_json(&bytes).ok()),
+            };
+            let runtime = native
+                .as_ref()
+                .and_then(|value| value.pointer("/experimental/clash_api/secret"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            Ok(sanitize_output(&text, &configured, runtime, mask))
+        })
+        .await
+        .unwrap_or_else(|_| "[Diagnostic output could not be sanitized]".into())
     }
 
     async fn check_kernel_release(&mut self) -> Result<&platform::Release> {
@@ -537,140 +686,392 @@ impl Manager {
         Ok(self.release.insert(release))
     }
 
-    fn initial_kernel_profile(&mut self) -> Result<Option<(String, Rendered)>> {
+    async fn initial_kernel_profile(
+        &mut self,
+        settings: &Settings,
+    ) -> Result<Option<(String, Rendered)>> {
         if self.active.is_some()
             || self.settings.explicit_config
-            || self.settings.config_path.try_exists()?
+            || tokio::fs::try_exists(&self.settings.config_path).await?
         {
             return Ok(None);
         }
 
-        let is_default = |entry: &Entry| entry.name.eq_ignore_ascii_case("Default");
-        if !self.profiles.iter().any(is_default) {
-            self.library.create("Default")?;
-            self.profiles = self.library.list()?;
-        }
-        let entry = self
-            .profiles
-            .iter()
-            .find(|entry| is_default(entry))
-            .context("Default profile is missing")?;
-        let config = self
-            .library
-            .render(entry, &self.settings.preferences, &self.store)?;
-        Ok(Some((entry.name.clone(), config)))
+        let settings = settings.clone();
+        let store = Arc::clone(&self.store);
+        let (profiles, initial) = background(move || {
+            let library = Library::new(&settings.data_dir);
+            let mut profiles = library.list()?;
+            let is_default = |entry: &Entry| entry.name.eq_ignore_ascii_case("Default");
+            if !profiles.iter().any(is_default) {
+                library.create("Default")?;
+                profiles = library.list()?;
+            }
+            let entry = profiles
+                .iter()
+                .find(|entry| is_default(entry))
+                .context("Default profile is missing")?;
+            let rendered = library.render(entry, &settings.preferences, &store)?;
+            let initial = (entry.name.clone(), rendered);
+            Ok((profiles, initial))
+        })
+        .await?;
+        self.profiles = profiles;
+        Ok(Some(initial))
     }
 
-    fn persist(&mut self, updated: Store) -> Result<()> {
-        updated.save(&self.store_path)?;
+    async fn persist(&mut self, updated: Arc<Store>) -> Result<()> {
+        let store = Arc::clone(&updated);
+        let path = self.store_path.clone();
+        background(move || store.save(&path)).await?;
         self.store = updated;
         Ok(())
     }
 
+    async fn edit_store<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let current = Arc::clone(&self.store);
+        let (store, result) = background(move || {
+            let mut store = (*current).clone();
+            let result = operation(&mut store)?;
+            Ok((Arc::new(store), result))
+        })
+        .await?;
+        self.persist(store).await?;
+        Ok(result)
+    }
+
     fn import_subscription(&mut self, name: String, url: String) -> Result<()> {
-        let mut store = Store::default();
-        store.upsert(
-            None,
-            Subscription {
-                name,
-                url,
-                ..Subscription::default()
-            },
-        )?;
-        let name = store.subscriptions[0].name.clone();
+        let source = normalized_source(Subscription {
+            name,
+            url,
+            ..Subscription::default()
+        })?;
+        self.start_import(source, true)
+    }
+
+    fn start_import(&mut self, source: Subscription, auto_prefix: bool) -> Result<()> {
         ensure!(
             !self
                 .store
                 .subscriptions
                 .iter()
-                .any(|item| item.name == name),
+                .any(|item| item.name == source.name),
             "Subscription name is already in use"
         );
-        self.fetch(store, FetchKind::Import(name))
+        let kind = FetchKind::Import {
+            name: source.name.clone(),
+            auto_prefix,
+        };
+        self.fetch(source, kind)
+    }
+
+    async fn save_subscription(
+        &mut self,
+        index: Option<usize>,
+        source: Subscription,
+    ) -> Result<bool> {
+        let source = normalized_source(source)?;
+        ensure!(
+            self.store
+                .subscriptions
+                .iter()
+                .enumerate()
+                .all(|(i, item)| { index == Some(i) || item.name != source.name }),
+            "Subscription name is already in use"
+        );
+        if let Some(index) = index {
+            let existing = self.subscription(index)?;
+            let name = existing.name.clone();
+            let address_changed = source.url != existing.url;
+            let fetch_changed =
+                source.proxy != existing.proxy || source.user_agent != existing.user_agent;
+            if address_changed || (source.enabled && (fetch_changed || existing.nodes.is_empty())) {
+                self.start_replacement(name, source, true)?;
+                return Ok(true);
+            }
+            let store = Arc::clone(&self.store);
+            let updated = background(move || {
+                let mut updated = (*store).clone();
+                updated.upsert(Some(index), source)?;
+                updated.subscriptions[index].outbounds()?;
+                Ok(Arc::new(updated))
+            })
+            .await?;
+            self.persist(updated).await?;
+            self.pending.remove(&name);
+            self.refresh_times.remove(&name);
+        } else if source.enabled {
+            self.start_import(source, false)?;
+            return Ok(true);
+        } else {
+            self.edit_store(move |updated| updated.upsert(None, source))
+                .await?;
+        }
+        Ok(false)
     }
 
     fn refresh(&mut self, index: usize) -> Result<()> {
-        let subscription = self.subscription(index)?.clone();
+        let source = Subscription::from(SubscriptionForm::from(self.subscription(index)?));
+        ensure!(source.enabled, "Enable this subscription before refreshing");
         ensure!(
-            subscription.enabled,
-            "Enable this subscription before refreshing"
+            self.pending
+                .get(&source.name)
+                .is_none_or(|current| !current.editing),
+            "A subscription edit is downloading"
         );
-        let source = Source::from(&subscription);
-        let name = subscription.name.clone();
-        let store = Store {
-            subscriptions: vec![subscription],
-            ..Store::default()
+        self.start_replacement(source.name.clone(), source, false)
+    }
+
+    fn start_replacement(
+        &mut self,
+        name: String,
+        source: Subscription,
+        editing: bool,
+    ) -> Result<()> {
+        self.next_fetch += 1;
+        let pending = PendingFetch {
+            generation: self.next_fetch,
+            editing,
         };
-        self.fetch(store, FetchKind::Refresh(source))?;
+        self.fetch(
+            source,
+            FetchKind::Existing {
+                name: name.clone(),
+                pending,
+            },
+        )?;
+        self.pending.insert(name.clone(), pending);
         self.refresh_times.insert(name, Instant::now());
         Ok(())
     }
 
-    fn fetch(&mut self, mut store: Store, kind: FetchKind) -> Result<()> {
+    fn fetch(&mut self, source: Subscription, kind: FetchKind) -> Result<()> {
         ensure!(self.fetches.len() < 4, "Subscription fetches are busy");
+        let runtime = self.settings.runtime_dir.clone();
+        let bootstrap = self.settings.preferences.bootstrap_proxy.clone();
         self.fetches.spawn(async move {
-            let result = store.refresh(0).await.and_then(|()| {
-                store
-                    .subscriptions
-                    .pop()
-                    .context("Fetched subscription is missing")
-            });
+            let mut candidate = Store {
+                subscriptions: vec![source],
+                ..Store::default()
+            };
+            let result = candidate
+                .refresh(
+                    0,
+                    bootstrap.as_deref(),
+                    core::diagnostic_mixed_proxy(&runtime),
+                )
+                .await
+                .and_then(|()| {
+                    candidate
+                        .subscriptions
+                        .pop()
+                        .context("Fetched subscription is missing")
+                });
             SubscriptionFetch { kind, result }
         });
         Ok(())
     }
 
     async fn report_fetches(&self) {
-        self.send(Event::Busy(
-            (!self.fetches.is_empty()).then_some("Fetching subscriptions…"),
-        ))
-        .await;
+        let activity = if !self.diagnostics.is_empty() {
+            Some("Checking environment…")
+        } else {
+            (!self.fetches.is_empty()).then_some("Fetching subscriptions…")
+        };
+        self.send(Event::Busy(activity)).await;
     }
 
-    fn complete_fetch(&mut self, fetch: SubscriptionFetch) -> Result<FetchCompletion> {
-        match fetch.kind {
-            FetchKind::Import(name) => fetch
-                .result
-                .and_then(|subscription| self.complete_import(subscription))
-                .with_context(|| format!("Could not import subscription {name}"))
-                .map(|message| FetchCompletion::Imported { name, message }),
-            FetchKind::Refresh(source) => self
-                .complete_refresh(source, fetch.result?)
-                .map(FetchCompletion::Refreshed),
-        }
+    async fn complete_fetch(&mut self, fetch: SubscriptionFetch) -> Result<FetchCompletion> {
+        let subscription = match fetch.kind {
+            FetchKind::Import { name, auto_prefix } => {
+                let result = async { self.complete_import(fetch.result?, auto_prefix).await }.await;
+                let message =
+                    result.with_context(|| format!("Could not import subscription {name}"))?;
+                return Ok(FetchCompletion::Imported { name, message });
+            }
+            FetchKind::Existing { name, pending } => {
+                if self.pending.get(&name) != Some(&pending) {
+                    return Ok(FetchCompletion::Superseded);
+                }
+                self.pending.remove(&name);
+                let index = self
+                    .store
+                    .subscriptions
+                    .iter()
+                    .position(|item| item.name == name);
+                let Some(index) = index else {
+                    return Ok(FetchCompletion::Superseded);
+                };
+                let candidate = fetch
+                    .result
+                    .with_context(|| format!("Could not update subscription {name}"))?;
+                (index, candidate, pending.editing)
+            }
+        };
+        let (index, subscription, editing) = subscription;
+        let name = subscription.name.clone();
+        let count = subscription.nodes.len();
+        let current = self.subscription(index)?;
+        let allow_pending = current.nodes.is_empty() || current.needs_validation;
+        let store = Arc::clone(&self.store);
+        let updated = background(move || {
+            let mut updated = (*store).clone();
+            updated.replace_fetched(index, subscription)?;
+            Ok(updated)
+        })
+        .await?;
+        let waiting = self.check_and_save(updated, index, allow_pending).await?;
+        let action = if editing { "updated" } else { "refreshed" };
+        let suffix = if waiting {
+            " · Waiting for sing-box validation"
+        } else {
+            ""
+        };
+        Ok(FetchCompletion::Refreshed(format!(
+            "{name} {action} · {count} outbounds{suffix}"
+        )))
     }
 
-    fn complete_import(&mut self, subscription: Subscription) -> Result<String> {
-        let name = &subscription.name;
+    async fn complete_import(
+        &mut self,
+        subscription: Subscription,
+        auto_prefix: bool,
+    ) -> Result<String> {
+        let name = subscription.name.clone();
         let count = subscription.nodes.len();
         let label = if count == 1 { "node" } else { "nodes" };
-        let message = format!("Imported {name} · {count} {label}");
-        let mut updated = self.store.clone();
-        updated.insert_imported(subscription)?;
-        self.persist(updated)?;
-        Ok(message)
+        let index = self.store.subscriptions.len();
+        let store = Arc::clone(&self.store);
+        let updated = background(move || {
+            let mut updated = (*store).clone();
+            if auto_prefix {
+                updated.insert_imported(subscription)?;
+            } else {
+                updated.upsert(None, subscription)?;
+            }
+            Ok(updated)
+        })
+        .await?;
+        let waiting = self.check_and_save(updated, index, true).await?;
+        let suffix = if waiting {
+            " · Waiting for sing-box validation"
+        } else {
+            ""
+        };
+        Ok(format!("Imported {name} · {count} {label}{suffix}"))
     }
 
-    fn complete_refresh(&mut self, source: Source, subscription: Subscription) -> Result<String> {
-        let mut updated = self.store.clone();
-        if let Some(current) = updated
-            .subscriptions
-            .iter_mut()
-            .find(|item| item.enabled && source.matches(item))
-            && current.updated_at <= subscription.updated_at
-        {
-            current.usage = subscription.usage;
-            current.nodes = subscription.nodes;
-            current.updated_at = subscription.updated_at;
-            let message = format!(
-                "{} refreshed · {} outbounds",
-                current.name,
-                current.nodes.len()
+    async fn check_and_save(
+        &mut self,
+        mut store: Store,
+        index: usize,
+        allow_pending: bool,
+    ) -> Result<bool> {
+        let executable = self.settings.sing_box.clone();
+        let available =
+            executable.is_some() || background(|| Ok(which::which("sing-box").is_ok())).await?;
+        let active_profile = self.active_entry()?.map(|entry| entry.name.clone());
+        let settings = self.settings.clone();
+        let (store, rendered) = background(move || {
+            let library = Library::new(&settings.data_dir);
+            let template = |kind: Template| -> Result<serde_json::Value> {
+                let file = kind.filename();
+                let bytes = std::fs::read(library.templates.join(file))
+                    .with_context(|| format!("Reading {file}"))?;
+                crate::config::parse_native_json(&bytes).with_context(|| format!("Reading {file}"))
+            };
+            let mut dns = template(Template::Dns)?;
+            if let Some(dns) = dns.as_object_mut() {
+                // Rules govern routing in the finished profile. The isolated
+                // check needs the original DNS server definitions and tags.
+                dns.remove("rules");
+                dns.remove("rule_set");
+            }
+            let resolver = template(Template::Routing)?
+                .get("default_domain_resolver")
+                .cloned();
+            let probe = store.probe_config(index, &library.templates, dns, resolver)?;
+            store.subscriptions[index].needs_validation = !available;
+            let active = if available && let Some(name) = active_profile {
+                let entry = library
+                    .list()?
+                    .into_iter()
+                    .find(|entry| entry.name == name)
+                    .context("Active profile is missing")?;
+                let profile = entry.read()?;
+                let source = &store.subscriptions[index];
+                if profile.raw_config.is_none()
+                    && source.enabled
+                    && (profile.subscriptions.is_empty()
+                        || profile.subscriptions.contains(&source.name))
+                {
+                    Some(library.render(&entry, &settings.preferences, &store)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            ensure!(
+                available || allow_pending,
+                "Install sing-box to validate the subscription update"
             );
-            self.persist(updated)?;
-            return Ok(message);
+            Ok((Arc::new(store), (probe, active)))
+        })
+        .await?;
+        if available {
+            self.preflight_subscription(executable.as_deref(), &rendered.0, rendered.1.as_ref())
+                .await?;
         }
-        Ok("Subscription refresh completed".into())
+        self.persist(store).await?;
+        Ok(!available)
+    }
+
+    async fn promote_pending(&mut self) -> bool {
+        let mut promoted = false;
+        for index in 0..self.store.subscriptions.len() {
+            if !self.store.subscriptions[index].needs_validation {
+                continue;
+            }
+            let store = Arc::clone(&self.store);
+            let result = async {
+                let updated = background(move || Ok((*store).clone())).await?;
+                self.check_and_save(updated, index, false).await?;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            match result {
+                Ok(()) => promoted = true,
+                Err(error) => {
+                    let name = self.store.subscriptions[index].name.clone();
+                    self.notice(Err(
+                        error.context(format!("Could not validate subscription {name}"))
+                    ))
+                    .await;
+                }
+            }
+        }
+        promoted
+    }
+
+    async fn preflight_subscription(
+        &self,
+        executable: Option<&Path>,
+        probe: &Rendered,
+        active: Option<&Rendered>,
+    ) -> Result<()> {
+        core::preflight(executable, &self.settings.runtime_dir, probe)
+            .await
+            .context("Invalid subscription outbounds")?;
+        if let Some(active) = active {
+            core::preflight(executable, &self.settings.runtime_dir, active)
+                .await
+                .context("Subscription cannot be used with the active profile")?;
+        }
+        Ok(())
     }
 
     fn subscription(&self, index: usize) -> Result<&Subscription> {
@@ -696,71 +1097,152 @@ impl Manager {
         }
     }
 
-    fn render_active(&self) -> Result<Rendered> {
-        match self.active_entry()? {
-            Some(entry) => self
-                .library
-                .render(entry, &self.settings.preferences, &self.store),
-            None => profiles::render_raw(
-                &self.settings.config_path,
-                false,
-                &self.settings.preferences,
-            ),
-        }
+    fn owned_entry(&self, index: usize) -> Result<Entry> {
+        let entry = self.entry(index)?;
+        Ok(Entry {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+        })
+    }
+
+    async fn render_active(&self) -> Result<Rendered> {
+        let entry = self.active_entry()?.map(|entry| Entry {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+        });
+        let store = Arc::clone(&self.store);
+        let settings = self.settings.clone();
+        background(move || render_entry(&settings, &store, entry.as_ref())).await
     }
 
     async fn activate(&mut self, index: usize) -> Result<()> {
-        let entry = self.entry(index)?;
+        let entry = self.owned_entry(index)?;
         let name = entry.name.clone();
-        let rendered = self
-            .library
-            .render(entry, &self.settings.preferences, &self.store)?;
-        self.apply(rendered).await?;
-        self.library.select(Some(&name))?;
+        self.promote_pending().await;
+        let store = Arc::clone(&self.store);
+        let settings = self.settings.clone();
+        let (rendered, update) = background(move || {
+            let rendered = render_entry(&settings, &store, Some(&entry))?;
+            let library = Library::new(&settings.data_dir);
+            let update = file_update(library.selection_update(Some(&entry.name))?);
+            Ok((rendered, update))
+        })
+        .await?;
+        self.apply(rendered, vec![update]).await?;
         self.active = Some(name);
         Ok(())
     }
 
-    async fn apply(&mut self, rendered: Rendered) -> Result<()> {
+    async fn apply(&mut self, rendered: Rendered, updates: Vec<core::FileUpdate>) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.requests
-            .send(core::Command::Apply(rendered.clone(), reply))
+            .send(core::Command::ApplyTransaction(
+                rendered.clone(),
+                updates,
+                reply,
+            ))
             .await?;
         result.await.context("Kernel controller disconnected")??;
-        self.rendered = Some(rendered);
+        self.rendered = Some(Arc::new(rendered));
         Ok(())
     }
 
     async fn toggle_network(&mut self, lan: bool) -> Result<()> {
-        let old = self.settings.preferences.clone();
-        let (_, live_lan, live_tun) = self.network();
-        let mut preferences = old.clone();
+        let before = self.network().await;
+        let mut next = before.clone();
         if lan {
-            preferences.allow_lan = !live_lan;
+            next.allow_lan = !before.allow_lan;
         } else {
-            preferences.tun = !live_tun;
-            if preferences.tun {
+            next.tun = !before.tun;
+        }
+        self.apply_network_update(before, next).await
+    }
+
+    async fn apply_network(&mut self, next: NetworkSettings) -> Result<()> {
+        let before = self.network().await;
+        self.apply_network_update(before, next).await
+    }
+
+    async fn apply_network_update(
+        &mut self,
+        before: NetworkSettings,
+        next: NetworkSettings,
+    ) -> Result<()> {
+        if before == next {
+            return Ok(());
+        }
+        let entry = self.active_entry()?.map(|entry| Entry {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+        });
+        let mut settings = self.settings.clone();
+        let store = Arc::clone(&self.store);
+        let previous = self.rendered.clone();
+        let (rendered, updates, settings) = background(move || {
+            if next.tun && !before.tun {
                 platform::check_tun()?;
             }
-        }
-        let rendered = match self.active_entry()? {
-            Some(entry) if entry.read()?.raw_config.is_none() => {
-                self.library.render(entry, &preferences, &self.store)?
-            }
-            _ => {
-                let mut config = match &self.rendered {
-                    Some(rendered) => rendered.clone(),
-                    None => self.render_active()?,
+            let raw = match &entry {
+                Some(entry) => entry.read()?.raw_config.is_some(),
+                None => true,
+            };
+            if raw && (next.allow_lan != before.allow_lan || next.mixed_port != before.mixed_port) {
+                let has_mixed = match previous {
+                    Some(config) => profiles::has_mixed(&config),
+                    None => profiles::has_mixed(&render_entry(&settings, &store, entry.as_ref())?),
                 };
-                profiles::toggle_raw(&mut config, &preferences, lan)?;
-                config
+                ensure!(
+                    has_mixed,
+                    "The active native configuration has no mixed inbound"
+                );
             }
-        };
-        self.apply(rendered).await?;
-        self.settings.preferences = preferences;
-        if let Err(error) = self.settings.save_preferences() {
-            self.settings.preferences = old;
-            return Err(error);
+            settings.preferences.update_network(&before, &next, raw)?;
+            let mut updates = vec![file_update(settings.preferences_update()?)];
+            let (rendered, baseline) = render_update(&settings, &store, entry.as_ref())?;
+            updates.extend(baseline);
+            Ok((rendered, updates, settings))
+        })
+        .await?;
+        self.apply(rendered, updates).await?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    async fn configuration_restored(&mut self, rendered: Rendered) -> Result<()> {
+        self.rendered = Some(Arc::new(rendered));
+        let mut settings = self.settings.clone();
+        let (settings, active) = background(move || {
+            let explicit = settings
+                .explicit_config
+                .then(|| settings.config_path.clone());
+            if settings.settings_path.try_exists()? {
+                settings.reload()?;
+            }
+            let active = if let Some(explicit) = explicit {
+                settings.config_path = explicit;
+                None
+            } else {
+                let library = Library::new(&settings.data_dir);
+                if library.runtime_only()? {
+                    settings.config_path = settings.runtime_dir.join("config.json");
+                }
+                library.active()?
+            };
+            Ok((settings, active))
+        })
+        .await?;
+        let previous = runtime_options(&self.settings);
+        let mut settings = settings;
+        if settings.sing_box != self.settings.sing_box {
+            resolve_kernel_version(&mut settings).await;
+        }
+        let updated = runtime_options(&settings);
+        self.active = active;
+        self.settings = settings;
+        if previous.delay_url != updated.delay_url || previous.refresh != updated.refresh {
+            self.runtime
+                .send(clash_api::Command::Configure(updated))
+                .await?;
         }
         Ok(())
     }
@@ -773,10 +1255,15 @@ impl Manager {
     async fn editor_finished(&mut self, editing: Editing) -> Result<()> {
         if matches!(editing, Editing::Settings) {
             let mut settings = self.settings.clone();
-            settings.reload()?;
+            let mut settings = background(move || {
+                settings.reload()?;
+                Ok(settings)
+            })
+            .await?;
             if let Some(path) = &settings.sing_box {
                 core::verify_kernel(path).await?;
             }
+            resolve_kernel_version(&mut settings).await;
             self.requests
                 .send(core::Command::SetExecutable(settings.sing_box.clone()))
                 .await?;
@@ -785,10 +1272,18 @@ impl Manager {
                 .await?;
             self.settings = settings;
         }
-        self.profiles = self.library.list()?;
-        if self.active.is_some() || self.settings.config_path.try_exists()? {
-            let rendered = self.render_active()?;
-            self.apply(rendered).await?;
+        let library = Library::new(&self.settings.data_dir);
+        self.profiles = background(move || library.list()).await?;
+        if self.active.is_some() || tokio::fs::try_exists(&self.settings.config_path).await? {
+            let entry = self.active_entry()?.map(|entry| Entry {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+            });
+            let settings = self.settings.clone();
+            let store = Arc::clone(&self.store);
+            let (rendered, baseline) =
+                background(move || render_update(&settings, &store, entry.as_ref())).await?;
+            self.apply(rendered, baseline.into_iter().collect()).await?;
         }
         Ok(())
     }
@@ -809,39 +1304,32 @@ impl Manager {
         Ok(())
     }
 
-    fn network(&self) -> (u16, bool, bool) {
-        let preferences = &self.settings.preferences;
-        let default = (
-            preferences.mixed_port,
-            preferences.allow_lan,
-            preferences.tun,
-        );
-        let config = self
-            .rendered
-            .as_ref()
-            .and_then(|rendered| serde_json::from_slice::<serde_json::Value>(&rendered.bytes).ok())
-            .or_else(|| {
-                let bytes = std::fs::read(&self.settings.config_path).ok()?;
-                serde_json::from_slice(&bytes).ok()
-            });
-        let Some(config) = config else { return default };
-        let Some(inbounds) = config["inbounds"].as_array() else {
-            return default;
-        };
-        let mixed = inbounds.iter().find(|inbound| inbound["type"] == "mixed");
-        let port = mixed
-            .and_then(|inbound| inbound["listen_port"].as_u64())
-            .and_then(|port| u16::try_from(port).ok())
-            .unwrap_or(preferences.mixed_port);
-        let lan = mixed
-            .is_some_and(|inbound| matches!(inbound["listen"].as_str(), Some("0.0.0.0" | "::")));
-        let tun = inbounds.iter().any(|item| item["type"] == "tun");
-        (port, lan, tun)
+    async fn network(&self) -> NetworkSettings {
+        let preferences = self.settings.preferences.clone();
+        let default = preferences.network();
+        let path = self.settings.config_path.clone();
+        let rendered = self.rendered.clone();
+        background(move || {
+            let native;
+            let rendered = match rendered.as_deref() {
+                Some(rendered) => rendered,
+                None => {
+                    native = Rendered {
+                        bytes: std::fs::read(&path)?,
+                        working_dir: path.parent().unwrap_or(Path::new(".")).to_owned(),
+                    };
+                    &native
+                }
+            };
+            Ok(profiles::network_settings(rendered, &preferences))
+        })
+        .await
+        .unwrap_or(default)
     }
 
     async fn snapshot(&self) {
         let preferences = &self.settings.preferences;
-        let (mixed_port, lan, tun) = self.network();
+        let network = self.network().await;
         let subscriptions = self
             .store
             .subscriptions
@@ -854,6 +1342,8 @@ impl Manager {
                     used: 0,
                     total: None,
                     expire: None,
+                    updated_at: item.updated_at,
+                    needs_validation: item.needs_validation,
                 };
                 if let Some(usage) = &item.usage {
                     summary.used = usage.upload.saturating_add(usage.download);
@@ -863,39 +1353,73 @@ impl Manager {
                 summary
             })
             .collect();
-        let profiles = self
+        let active = self.active.clone();
+        let entries: Vec<Entry> = self
             .profiles
             .iter()
-            .map(|entry| ProfileSummary {
+            .map(|entry| Entry {
                 name: entry.name.clone(),
-                active: self.active.as_ref() == Some(&entry.name),
-                raw: entry
-                    .read()
-                    .is_ok_and(|profile| profile.raw_config.is_some()),
+                path: entry.path.clone(),
             })
             .collect();
+        let profiles = background(move || {
+            Ok(entries
+                .into_iter()
+                .map(|entry| {
+                    let raw = entry
+                        .read()
+                        .is_ok_and(|profile| profile.raw_config.is_some());
+                    let active = active.as_ref() == Some(&entry.name);
+                    ProfileSummary {
+                        name: entry.name,
+                        raw,
+                        active,
+                    }
+                })
+                .collect())
+        })
+        .await
+        .unwrap_or_default();
         self.send(Event::Snapshot(Snapshot {
             subscriptions,
             profiles,
             active_profile: self.active.clone(),
-            has_config: self.rendered.is_some() || self.settings.config_path.is_file(),
+            has_config: self.rendered.is_some()
+                || tokio::fs::metadata(&self.settings.config_path)
+                    .await
+                    .is_ok_and(|file| file.is_file()),
             data_dir: self.settings.data_dir.display().to_string(),
-            mixed_port,
-            api_port: preferences.api_port,
+            mixed_port: network.mixed_port,
+            api_port: network.api_port,
             has_api_secret: !preferences.api_secret.is_empty(),
-            delay_url: redact_log(&preferences.delay_url, &preferences.api_secret),
+            delay_url: if !preferences.privacy_mask
+                && preferences.delay_url == "https://www.gstatic.com/generate_204"
+                && (preferences.api_secret.is_empty()
+                    || !preferences.delay_url.contains(&preferences.api_secret))
+            {
+                preferences.delay_url.clone()
+            } else {
+                sanitize_output(
+                    &preferences.delay_url,
+                    &preferences.api_secret,
+                    "",
+                    preferences.privacy_mask,
+                )
+            },
             refresh_seconds: preferences.refresh_seconds,
             kernel: self
                 .settings
                 .sing_box
                 .as_ref()
                 .map_or_else(|| "PATH".into(), |path| path.display().to_string()),
-            lan,
-            tun,
+            lan: network.allow_lan,
+            tun: network.tun,
             system_proxy: self.proxy.enabled(),
             local_nodes: self.store.local_nodes.len(),
             release: self.release.as_ref().map(|release| release.version.clone()),
             github_mirror: preferences.github_mirror,
+            network,
+            privacy_mask: preferences.privacy_mask,
         }))
         .await;
     }
@@ -905,29 +1429,24 @@ impl Manager {
     }
 
     async fn notice(&self, result: Result<String>) {
-        let result = result.map_err(|error| format!("{error:#}"));
-        let secret = &self.settings.preferences.api_secret;
-        let result = result
-            .map(|text| redact_log(&text, secret))
-            .map_err(|text| redact_log(&text, secret));
-        let entry = match &result {
-            Ok(text) => format!("INFO {text}\n"),
-            Err(text) => format!("ERROR {text}\n"),
+        let result = match result {
+            Ok(text) => Ok(self.record_notice("INFO", text).await),
+            Err(error) => Err(self.record_notice("ERROR", format!("{error:#}")).await),
         };
-        self.log_notice(&entry).await;
         self.send(Event::Notice(result)).await;
     }
 
-    async fn log_notice(&self, entry: &str) {
+    async fn record_notice(&self, level: &str, text: String) -> String {
+        let text = self.redact_output(text).await;
         let path = self.settings.data_dir.join("logs").join("boxtui.log");
-        if let Ok(mut log) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .await
-        {
-            let _ = log.write_all(entry.as_bytes()).await;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        if let Ok(mut log) = options.open(path).await {
+            let _ = log.write_all(format!("{level} {text}\n").as_bytes()).await;
         }
+        text
     }
 }
 
@@ -978,6 +1497,119 @@ impl From<SubscriptionForm> for Subscription {
     }
 }
 
+fn newest_config(
+    mut rendered: Rendered,
+    receiver: &mut mpsc::UnboundedReceiver<Rendered>,
+) -> Rendered {
+    while let Ok(next) = receiver.try_recv() {
+        rendered = next;
+    }
+    rendered
+}
+
+fn file_update((path, bytes): (PathBuf, Vec<u8>)) -> core::FileUpdate {
+    core::FileUpdate {
+        path,
+        bytes: Some(bytes),
+    }
+}
+
+fn render_entry(settings: &Settings, store: &Store, entry: Option<&Entry>) -> Result<Rendered> {
+    match entry {
+        Some(entry) => Library::new(&settings.data_dir).render(entry, &settings.preferences, store),
+        None if runtime_config(settings) => RawBaseline::load(settings)?.render(settings),
+        None => profiles::render_raw(&settings.config_path, false, &settings.preferences),
+    }
+}
+
+fn render_update(
+    settings: &Settings,
+    store: &Store,
+    entry: Option<&Entry>,
+) -> Result<(Rendered, Option<core::FileUpdate>)> {
+    if entry.is_none() && runtime_config(settings) {
+        let mut baseline = RawBaseline::load(settings)?;
+        let rendered = baseline.render(settings)?;
+        baseline.last_output = config_digest(&rendered.bytes);
+        let update = file_update((
+            settings.runtime_dir.join(core::RAW_OVERLAY_BASE),
+            serde_json::to_vec(&baseline)?,
+        ));
+        Ok((rendered, Some(update)))
+    } else {
+        Ok((render_entry(settings, store, entry)?, None))
+    }
+}
+
+async fn resolve_kernel_version(settings: &mut Settings) {
+    settings.preferences.kernel_version = core::executable_version(settings.sing_box.as_deref())
+        .await
+        .ok()
+        .and_then(|output| crate::config::KernelVersion::parse(&output));
+}
+
+fn runtime_config(settings: &Settings) -> bool {
+    settings.config_path == settings.runtime_dir.join("config.json")
+}
+
+#[derive(Deserialize, Serialize)]
+struct RawBaseline {
+    config: String,
+    working_dir: PathBuf,
+    last_output: String,
+}
+
+impl RawBaseline {
+    fn load(settings: &Settings) -> Result<Self> {
+        let bytes =
+            std::fs::read(&settings.config_path).context("Reading runtime configuration")?;
+        let digest = config_digest(&bytes);
+        let saved_path = settings.runtime_dir.join(core::RAW_OVERLAY_BASE);
+        match std::fs::read(saved_path) {
+            Ok(saved) => {
+                let baseline: Self =
+                    serde_json::from_slice(&saved).context("Reading native overlay base")?;
+                if baseline.last_output == digest {
+                    return Ok(baseline);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Reading native overlay base"),
+        }
+        let working_dir = std::fs::read(settings.runtime_dir.join("config.cwd"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| settings.runtime_dir.clone());
+        Ok(Self {
+            config: String::from_utf8(bytes).context("Configuration is not UTF-8")?,
+            working_dir,
+            last_output: digest,
+        })
+    }
+
+    fn render(&self, settings: &Settings) -> Result<Rendered> {
+        profiles::render_raw_bytes(
+            self.config.as_bytes().to_vec(),
+            self.working_dir.clone(),
+            false,
+            &settings.preferences,
+        )
+    }
+}
+
+fn config_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn normalized_source(source: Subscription) -> Result<Subscription> {
+    let mut store = Store::default();
+    store.upsert(None, source)?;
+    store
+        .subscriptions
+        .pop()
+        .context("Missing subscription source")
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -992,6 +1624,21 @@ pub fn runtime_options(settings: &Settings) -> clash_api::Options {
     }
 }
 
+fn sanitize_output(text: &str, configured: &str, runtime: &str, mask: bool) -> String {
+    let text = crate::privacy::display(text, false);
+    let text = if runtime.is_empty() || runtime == configured {
+        text
+    } else {
+        std::borrow::Cow::Owned(text.replace(runtime, "[redacted]"))
+    };
+    let text = redact_log(&text, configured);
+    if mask {
+        crate::privacy::mask(&text)
+    } else {
+        text
+    }
+}
+
 pub(crate) fn redact_log(text: &str, secret: &str) -> String {
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -999,39 +1646,44 @@ pub(crate) fn redact_log(text: &str, secret: &str) -> String {
         )
         .unwrap()
     });
-    let scrubbed = SENSITIVE.replace_all(text, |captures: &regex::Captures<'_>| {
-        let url = &captures[0];
-        match url::Url::parse(url) {
-            Ok(parsed)
-                if matches!(parsed.scheme(), "http" | "https")
-                    && parsed.username().is_empty()
-                    && parsed.password().is_none()
-                    && parsed.query().is_none()
-                    && parsed.fragment().is_none() =>
-            {
-                url.to_string()
-            }
-            Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                format!(
-                    "{}://{}/…",
-                    url.scheme(),
-                    url.host_str().unwrap_or_default()
-                )
-            }
-            _ => "[redacted]".to_owned(),
-        }
+    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?ix)(\b(?:password|private[_-]?key|public[_-]?key|short[_-]?ids?|(?:api[_-]?|client[_-]?)?secret|(?:access[_-]?)?token|api[_-]?key)["']?\s*[:=]\s*|\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)"#,
+            r#"(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[[^\]]*(?:\]|\z)|[^\s,"'<>\[\]{};]+)"#,
+        ))
+        .unwrap()
     });
-    if secret.is_empty() {
-        scrubbed.into_owned()
+    let text = if secret.is_empty() {
+        std::borrow::Cow::Borrowed(text)
     } else {
-        scrubbed.replace(secret, "[redacted]")
-    }
+        std::borrow::Cow::Owned(text.replace(secret, "[redacted]"))
+    };
+    let scrubbed =
+        SENSITIVE.replace_all(
+            &text,
+            |captures: &regex::Captures<'_>| match url::Url::parse(&captures[0]) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                    format!(
+                        "{}://{}/…",
+                        url.scheme(),
+                        url.host_str().unwrap_or_default()
+                    )
+                }
+                _ => "[redacted]".to_owned(),
+            },
+        );
+    CREDENTIAL
+        .replace_all(&scrubbed, |captures: &regex::Captures<'_>| {
+            format!("{}[redacted]", &captures[1])
+        })
+        .into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn imports_subscriptions_without_blocking_and_preserves_store_on_failure() -> Result<()> {
         use tokio::{io::AsyncReadExt, net::TcpListener};
@@ -1042,8 +1694,9 @@ mod tests {
         let (runtime, _api) = mpsc::channel(1);
         let (commands, command_rx) = mpsc::channel(8);
         let (events, mut event_rx) = mpsc::channel(32);
+        let kernel = check_fixture(&data_dir)?;
         let settings = Settings {
-            sing_box: None,
+            sing_box: Some(kernel),
             config_path: data_dir.join("raw.json"),
             runtime_dir: data_dir.join("runtime"),
             data_dir: data_dir.clone(),
@@ -1051,6 +1704,7 @@ mod tests {
             explicit_config: true,
             preferences: Default::default(),
         };
+        std::fs::create_dir_all(&settings.runtime_dir)?;
         let preferences = settings.preferences.clone();
         let library = Library::new(&data_dir);
         library.init()?;
@@ -1066,6 +1720,9 @@ mod tests {
                 ("200 OK", r#"[{"type":"direct","tag":"imported-node"}]"#),
                 ("200 OK", "{}"),
                 ("503 Service Unavailable", ""),
+                ("200 OK", r#"[{"type":"fixture-unsupported","tag":"bad"}]"#),
+                ("503 Service Unavailable", ""),
+                ("200 OK", r#"[{"type":"direct","tag":"replacement-node"}]"#),
             ] {
                 let (mut socket, _) = listener.accept().await?;
                 let mut request = Vec::new();
@@ -1088,7 +1745,16 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         });
-        let manager = tokio::spawn(run(settings, command_rx, requests, runtime, events, None));
+        let (_configuration, configuration_rx) = mpsc::unbounded_channel();
+        let manager = tokio::spawn(run(
+            settings,
+            command_rx,
+            requests,
+            runtime,
+            events,
+            None,
+            configuration_rx,
+        ));
         let import = |name: &str| Command::ImportSubscription {
             name: name.to_owned(),
             url: format!(" http://{address}/subscription?fixture-token=hidden "),
@@ -1116,6 +1782,7 @@ mod tests {
                     assert_eq!(message, "Imported Fixture source · 1 node");
                     break;
                 }
+                Event::Notice(Err(error)) => anyhow::bail!("Unexpected import error: {error}"),
                 _ => {}
             }
         }
@@ -1125,6 +1792,8 @@ mod tests {
         assert_eq!(imported.used, 5);
         assert_eq!(imported.total, Some(9));
         assert_eq!(imported.expire, Some(2_000_000_000));
+        assert!(imported.updated_at.is_some());
+        assert!(!imported.needs_validation);
 
         let saved = std::fs::read(&store_path)?;
         let store = Store::load(&store_path)?;
@@ -1145,6 +1814,7 @@ mod tests {
         for (name, reason) in [
             ("Unparseable", "JSON config has no outbounds array"),
             ("Unavailable", "503 Service Unavailable"),
+            ("Invalid kernel outbound", "unknown outbound type"),
             ("Fixture source", "Subscription name is already in use"),
         ] {
             commands.send(import(name)).await?;
@@ -1153,12 +1823,228 @@ mod tests {
             assert!(!error.contains("fixture-token"));
             assert_eq!(std::fs::read(&store_path)?, saved);
         }
+        let editor_form = |label: &str| -> Result<Command> {
+            let mut form = SubscriptionForm::from(&store.subscriptions[0]);
+            form.url = format!("http://{address}/{label}?fixture-token=hidden");
+            Ok(Command::SaveSubscription {
+                index: Some(0),
+                text: toml::to_string(&form)?,
+            })
+        };
+        commands.send(editor_form("broken")?).await?;
+        let error = next_notice(&mut event_rx).await.unwrap_err();
+        assert!(error.contains("503 Service Unavailable"), "{error}");
+        assert!(!error.contains("fixture-token"));
+        assert_eq!(std::fs::read(&store_path)?, saved);
+
+        commands.send(editor_form("recovered")?).await?;
+        assert_eq!(
+            next_notice(&mut event_rx).await,
+            Ok("Fixture source updated · 1 outbounds".into())
+        );
+        let recovered = Store::load(&store_path)?;
+        let subscription = &recovered.subscriptions[0];
+        assert!(subscription.url.contains("/recovered?"));
+        assert_eq!(subscription.nodes[0]["tag"], "replacement-node");
+        assert_eq!(subscription.usage, store.subscriptions[0].usage);
+        assert!(!subscription.needs_validation);
         server.await??;
         drop(commands);
         manager.await??;
         Ok(())
     }
 
+    #[test]
+    fn runtime_only_base_survives_tun_switching_and_ignores_replaced_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let runtime_dir = directory.path().to_owned();
+        let cwd = runtime_dir.join("original-directory");
+        let mut settings = Settings {
+            config_path: runtime_dir.join("config.json"),
+            runtime_dir: runtime_dir.clone(),
+            data_dir: runtime_dir.clone(),
+            settings_path: runtime_dir.join("settings.toml"),
+            sing_box: None,
+            explicit_config: false,
+            preferences: Default::default(),
+        };
+        let source = serde_json::json!({"inbounds": [{
+            "type": "tun", "tag": "original", "address": ["198.18.0.1/30"],
+            "auto_route": true, "strict_route": true, "exclude_uid": [1000]
+        }]});
+        std::fs::write(&settings.config_path, serde_json::to_vec(&source)?)?;
+        std::fs::write(runtime_dir.join("config.cwd"), serde_json::to_vec(&cwd)?)?;
+        let mut baseline = RawBaseline::load(&settings)?;
+        let before =
+            profiles::network_settings(&baseline.render(&settings)?, &settings.preferences);
+        let mut disabled = before.clone();
+        disabled.tun = false;
+        settings
+            .preferences
+            .update_network(&before, &disabled, true)?;
+        let rendered = baseline.render(&settings)?;
+        assert_eq!(rendered.working_dir, cwd);
+        let config = crate::config::parse_native_json(&rendered.bytes)?;
+        assert_eq!(config["inbounds"], serde_json::json!([]));
+        baseline.last_output = config_digest(&rendered.bytes);
+        std::fs::write(&settings.config_path, &rendered.bytes)?;
+        std::fs::write(
+            runtime_dir.join(core::RAW_OVERLAY_BASE),
+            serde_json::to_vec(&baseline)?,
+        )?;
+
+        let before = profiles::network_settings(&rendered, &settings.preferences);
+        let mut enabled = before.clone();
+        enabled.tun = true;
+        settings
+            .preferences
+            .update_network(&before, &enabled, true)?;
+        let baseline = RawBaseline::load(&settings)?;
+        let rendered = baseline.render(&settings)?;
+        assert_eq!(
+            crate::config::parse_native_json(&rendered.bytes)?["inbounds"],
+            source["inbounds"]
+        );
+
+        std::fs::write(&settings.config_path, br#"{"log":{"level":"error"}}"#)?;
+        assert_eq!(
+            RawBaseline::load(&settings)?.config,
+            r#"{"log":{"level":"error"}}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_output_uses_configured_and_native_secrets_before_optional_mask() {
+        let text = "configured-fixture-secret native-fixture-secret 203.0.113.9 node.fixture.test https://private.fixture.test/token";
+        let basic = sanitize_output(
+            text,
+            "configured-fixture-secret",
+            "native-fixture-secret",
+            false,
+        );
+        assert!(!basic.contains("fixture-secret"));
+        assert!(basic.contains("203.0.113.9"));
+
+        let masked = sanitize_output(
+            text,
+            "configured-fixture-secret",
+            "native-fixture-secret",
+            true,
+        );
+        for literal in [
+            "fixture-secret",
+            "203.0.113.9",
+            "node.fixture.test",
+            "private.fixture.test",
+            "/token",
+        ] {
+            assert!(!masked.contains(literal), "{masked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_fetch_cannot_replace_a_recreated_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let data_dir = directory.path().to_path_buf();
+        let store_path = data_dir.join("subscriptions.json");
+        let source = Subscription {
+            name: "same name".into(),
+            url: "https://example.test/list".into(),
+            nodes: vec![serde_json::json!({"type":"direct","tag":"current"})],
+            ..Default::default()
+        };
+        let mut store = Store::default();
+        store.upsert(None, source.clone())?;
+        store.save(&store_path)?;
+        let saved = std::fs::read(&store_path)?;
+        let (requests, _) = mpsc::channel(1);
+        let (runtime, _) = mpsc::channel(1);
+        let (events, _) = mpsc::channel(1);
+        let pending = PendingFetch {
+            generation: 5,
+            editing: true,
+        };
+        let mut manager = Manager {
+            settings: Settings {
+                data_dir: data_dir.clone(),
+                runtime_dir: data_dir.join("runtime"),
+                config_path: data_dir.join("runtime/config.json"),
+                settings_path: data_dir.join("settings.toml"),
+                sing_box: None,
+                explicit_config: false,
+                preferences: Default::default(),
+            },
+            store: Arc::new(store),
+            store_path: store_path.clone(),
+            library: Library::new(&data_dir),
+            profiles: vec![],
+            active: None,
+            rendered: None,
+            release: None,
+            proxy: platform::SystemProxy::default(),
+            requests,
+            runtime,
+            events,
+            editor: None,
+            fetches: JoinSet::new(),
+            diagnostics: JoinSet::new(),
+            refresh_times: HashMap::new(),
+            pending: HashMap::from([(source.name.clone(), pending)]),
+            next_fetch: 5,
+        };
+        let stale = SubscriptionFetch {
+            kind: FetchKind::Existing {
+                name: source.name.clone(),
+                pending: PendingFetch {
+                    generation: 4,
+                    editing: false,
+                },
+            },
+            result: Ok(Subscription {
+                nodes: vec![serde_json::json!({"type":"direct","tag":"obsolete"})],
+                ..source.clone()
+            }),
+        };
+        assert!(matches!(
+            manager.complete_fetch(stale).await?,
+            FetchCompletion::Superseded
+        ));
+        assert_eq!(
+            manager
+                .pending
+                .get(&source.name)
+                .map(|pending| pending.generation),
+            Some(5)
+        );
+        assert_eq!(std::fs::read(&store_path)?, saved);
+        assert_eq!(manager.subscription(0)?.nodes, source.nodes);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_fixture(directory: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join("sing-box");
+        std::fs::write(
+            &path,
+            concat!(
+                "#!/bin/sh\n",
+                "case \"$1\" in\n",
+                "version) printf '%s\\n' 'sing-box version 1.14.10' ;;\n",
+                "check) [ \"$2\" = '-c' ] && [ -s \"$3\" ] || exit 2\n",
+                "  if grep -q fixture-unsupported \"$3\"; then\n",
+                "    printf '%s\\n' 'FATAL unknown outbound type' >&2; exit 1\n",
+                "  fi ;;\n",
+                "*) exit 2 ;;\n",
+                "esac\n",
+            ),
+        )?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(path)
+    }
+
+    #[cfg(unix)]
     async fn next_event(events: &mut mpsc::Receiver<Event>) -> Event {
         time::timeout(Duration::from_secs(5), events.recv())
             .await
@@ -1166,6 +2052,7 @@ mod tests {
             .expect("manager events closed")
     }
 
+    #[cfg(unix)]
     async fn next_notice(events: &mut mpsc::Receiver<Event>) -> Result<String, String> {
         loop {
             if let Event::Notice(result) = next_event(events).await {
@@ -1187,6 +2074,113 @@ mod tests {
             Subscription::from(toml::from_str::<SubscriptionForm>(&form).unwrap()).name,
             "source"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notice_and_export_hide_credentials_and_respect_privacy_mode() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let data_dir = directory.path().to_owned();
+        let mut settings = Settings {
+            sing_box: None,
+            config_path: data_dir.join("raw.json"),
+            runtime_dir: data_dir.join("runtime"),
+            data_dir: data_dir.clone(),
+            settings_path: data_dir.join("settings.toml"),
+            explicit_config: true,
+            preferences: Default::default(),
+        };
+        let configured = "configured-fixture-key";
+        let native = "native-fixture-key";
+        let password = concat!("unrelated-", "fixture-value");
+        settings.preferences.api_secret = configured.into();
+        std::fs::write(&settings.settings_path, "")?;
+        let config = serde_json::json!({"experimental": {"clash_api": {"secret": native}}});
+        std::fs::write(&settings.config_path, serde_json::to_vec(&config)?)?;
+        let mut store = Store::default();
+        store.upsert(
+            None,
+            Subscription {
+                name: "saved subscription".into(),
+                url: "https://recorded.fixture.test/stored-path".into(),
+                ..Default::default()
+            },
+        )?;
+        store.save(&data_dir.join("subscriptions.json"))?;
+
+        let (requests, _kernel) = mpsc::channel(1);
+        let (runtime, _api) = mpsc::channel(1);
+        let (commands, command_rx) = mpsc::channel(8);
+        let (events, mut event_rx) = mpsc::channel(32);
+        let (_configuration, configuration_rx) = mpsc::unbounded_channel();
+        let manager = tokio::spawn(run(
+            settings,
+            command_rx,
+            requests,
+            runtime,
+            events,
+            None,
+            configuration_rx,
+        ));
+        let text = format!(
+            "https://recorded.fixture.test/stored-path https://unknown.fixture.test/private-path password=\x1b[31m{password}\x1b[0m {configured} {native} 203.0.113.9 example-node.fixture.test",
+        );
+        let disk = data_dir.join("logs/boxtui.log");
+        commands.send(Command::EditorFailed(text.clone())).await?;
+        let notice = next_notice(&mut event_rx).await.unwrap_err();
+        let basic = std::fs::read_to_string(&disk)?;
+        assert_eq!(basic, format!("ERROR {notice}\n"));
+        assert_eq!(
+            std::fs::metadata(&disk)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(basic.contains("203.0.113.9"));
+        assert!(basic.contains("example-node.fixture.test"));
+        let excluded = [
+            "recorded.fixture.test",
+            "stored-path",
+            "private-path",
+            password,
+            configured,
+            native,
+        ];
+        for value in excluded {
+            assert!(!basic.contains(value), "{value}");
+        }
+
+        commands.send(Command::ExportLogs(text.clone())).await?;
+        let notice = next_notice(&mut event_rx).await.unwrap();
+        let path = notice
+            .strip_prefix("Exported ")
+            .context("export notice missing path")?;
+        let export = std::fs::read_to_string(path)?;
+        for value in excluded {
+            assert!(!export.contains(value), "{value}");
+        }
+        assert!(export.contains("203.0.113.9"));
+
+        commands.send(Command::TogglePrivacy).await?;
+        assert_eq!(
+            next_notice(&mut event_rx).await,
+            Ok("Privacy mask enabled".into())
+        );
+        commands.send(Command::EditorFailed(text.clone())).await?;
+        let notice = next_notice(&mut event_rx).await.unwrap_err();
+        let log = std::fs::read_to_string(&disk)?;
+        assert_eq!(log.lines().last(), Some(format!("ERROR {notice}").as_str()));
+        for value in excluded.into_iter().chain([
+            "203.0.113.9",
+            "example-node.fixture.test",
+            "unknown.fixture.test",
+        ]) {
+            assert!(!notice.contains(value), "{value}");
+        }
+
+        drop(commands);
+        manager.await??;
+        Ok(())
     }
 
     #[test]

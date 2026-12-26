@@ -183,13 +183,15 @@ impl Library {
         }
     }
 
-    pub fn select(&self, name: Option<&str>) -> Result<()> {
+    pub fn selection_update(&self, name: Option<&str>) -> Result<(PathBuf, Vec<u8>)> {
         let selection = Selection {
             active: name.map(str::to_owned),
             runtime_only: name.is_none(),
         };
-        let bytes = toml::to_string(&selection)?;
-        write_atomic(&self.profiles.join(".active.toml"), bytes.as_bytes())
+        Ok((
+            self.profiles.join(".active.toml"),
+            toml::to_string(&selection)?.into_bytes(),
+        ))
     }
 
     pub fn render(
@@ -247,19 +249,29 @@ pub struct Rendered {
 }
 
 pub fn render_raw(path: &Path, inject: bool, preferences: &Preferences) -> Result<Rendered> {
-    let mut bytes = fs::read(path).context("Reading raw configuration")?;
-    if inject {
-        let mut config = serde_json::from_slice(&bytes).context("Invalid raw JSON")?;
-        inject_api(&mut config, preferences)?;
+    let bytes = fs::read(path).context("Reading raw configuration")?;
+    let working_dir = path
+        .parent()
+        .context("Raw configuration has no parent directory")?
+        .to_owned();
+    render_raw_bytes(bytes, working_dir, inject, preferences)
+}
+
+pub fn render_raw_bytes(
+    mut bytes: Vec<u8>,
+    working_dir: PathBuf,
+    inject: bool,
+    preferences: &Preferences,
+) -> Result<Rendered> {
+    if inject || !preferences.raw_network.is_empty() || preferences.tun_filter_ipv6 {
+        let mut config = super::parse_native_json(&bytes).context("Invalid raw JSON")?;
+        if inject {
+            inject_api(&mut config, preferences)?;
+        }
+        apply_raw_network(&mut config, preferences)?;
         bytes = serde_json::to_vec_pretty(&config)?;
     }
-    Ok(Rendered {
-        bytes,
-        working_dir: path
-            .parent()
-            .context("Raw configuration has no parent directory")?
-            .into(),
-    })
+    Ok(Rendered { bytes, working_dir })
 }
 
 struct Templates {
@@ -292,7 +304,7 @@ fn compile(
         }),
     );
     if preferences.tun {
-        inbounds.push(tun_inbound(preferences));
+        inbounds.push(tun_inbound(preferences)?);
     }
 
     let outbounds = strategy(profile, preferences, &nodes)?;
@@ -403,8 +415,7 @@ fn inject_api(config: &mut Value, preferences: &Preferences) -> Result<()> {
 }
 
 pub fn redact_config(bytes: &[u8]) -> Result<String> {
-    let mut config: Value = serde_json::from_slice(bytes)
-        .map_err(|_| anyhow::anyhow!("Preview requires JSON without comments"))?;
+    let mut config = super::parse_native_json(bytes)?;
     redact(&mut config);
     Ok(serde_json::to_string_pretty(&config)?)
 }
@@ -419,6 +430,9 @@ fn redact(value: &mut Value) {
                         | "uuid"
                         | "password"
                         | "private_key"
+                        | "public_key"
+                        | "short_id"
+                        | "short_ids"
                         | "token"
                         | "auth"
                         | "username"
@@ -450,49 +464,372 @@ fn redact(value: &mut Value) {
     }
 }
 
-pub fn toggle_raw(rendered: &mut Rendered, preferences: &Preferences, lan: bool) -> Result<()> {
-    let mut config: Value =
-        serde_json::from_slice(&rendered.bytes).context("Raw configuration must be JSON")?;
-    if !lan && config["inbounds"].is_null() {
-        config["inbounds"] = json!([]);
+pub fn has_mixed(rendered: &Rendered) -> bool {
+    super::parse_native_json(&rendered.bytes).is_ok_and(|config| {
+        config["inbounds"]
+            .as_array()
+            .is_some_and(|inbounds| inbounds.iter().any(|inbound| inbound["type"] == "mixed"))
+    })
+}
+
+pub fn network_settings(rendered: &Rendered, preferences: &Preferences) -> super::NetworkSettings {
+    let mut network = preferences.network();
+    let Ok(config) = super::parse_native_json(&rendered.bytes) else {
+        return network;
+    };
+    network.tun = false;
+    network.allow_lan = false;
+    network.mixed_port = 0;
+    network.api_port = 0;
+    if let Some(inbounds) = config["inbounds"].as_array() {
+        if let Some(mixed) = inbounds.iter().find(|inbound| inbound["type"] == "mixed") {
+            network.allow_lan = matches!(mixed["listen"].as_str(), None | Some("0.0.0.0" | "::"));
+            if let Some(port) = port(&mixed["listen_port"]) {
+                network.mixed_port = port;
+            }
+        }
+        if let Some(tun) = inbounds.iter().find(|inbound| inbound["type"] == "tun") {
+            network.tun = true;
+            network.tun_auto_route = tun["auto_route"] == true;
+            network.tun_auto_redirect = tun["auto_redirect"] == true;
+            if let Some(stack @ ("system" | "mixed" | "gvisor")) = tun["stack"].as_str() {
+                network.tun_stack = stack.into();
+            }
+            if let Some(address) = tun["address"].as_str() {
+                network.tun_addresses = vec![address.into()];
+            } else if let Some(addresses) = tun["address"].as_array() {
+                network.tun_addresses = addresses
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
     }
-    let inbounds = config["inbounds"]
-        .as_array_mut()
-        .context("Raw configuration has no inbound array")?;
-    if lan {
-        let mixed = inbounds
+    if let Some(port) = config
+        .pointer("/experimental/clash_api/external_controller")
+        .and_then(Value::as_str)
+        .and_then(|address| address.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+    {
+        network.api_port = port;
+    }
+    network
+}
+
+fn port(value: &Value) -> Option<u16> {
+    value.as_u64().and_then(|port| u16::try_from(port).ok())
+}
+
+fn apply_raw_network(config: &mut Value, preferences: &Preferences) -> Result<()> {
+    let overlay = &preferences.raw_network;
+    if overlay.is_empty() && !preferences.tun_filter_ipv6 {
+        return Ok(());
+    }
+    ensure!(
+        config.is_object(),
+        "Raw configuration must be a JSON object"
+    );
+    let mut set_underlay = false;
+    if overlay.allow_lan.is_some()
+        || overlay.mixed_port.is_some()
+        || overlay.tun.is_some()
+        || overlay.tun_stack.is_some()
+        || overlay.tun_addresses.is_some()
+        || overlay.tun_auto_route.is_some()
+        || overlay.tun_auto_redirect.is_some()
+        || preferences.tun_filter_ipv6
+    {
+        if config["inbounds"].is_null() {
+            config["inbounds"] = json!([]);
+        }
+        let inbounds = config["inbounds"]
+            .as_array_mut()
+            .context("Raw configuration inbounds must be an array")?;
+        if (overlay.allow_lan.is_some() || overlay.mixed_port.is_some())
+            && let Some(mixed) = inbounds.iter_mut().find(|item| item["type"] == "mixed")
+        {
+            if let Some(allow_lan) = overlay.allow_lan {
+                mixed["listen"] = json!(if allow_lan { "0.0.0.0" } else { "127.0.0.1" });
+            }
+            if let Some(port) = overlay.mixed_port {
+                mixed["listen_port"] = json!(port);
+            }
+        }
+        match overlay.tun {
+            Some(false) => inbounds.retain(|inbound| inbound["type"] != "tun"),
+            Some(true) if !inbounds.iter().any(|item| item["type"] == "tun") => {
+                // Apply the raw overrides before evaluating IPv6. The generated
+                // defaults are used only when the source has no TUN inbound.
+                inbounds.push(tun_inbound_base(preferences));
+                set_underlay = true;
+            }
+            _ => (),
+        }
+        if let Some(tun) = inbounds.iter_mut().find(|item| item["type"] == "tun") {
+            if let Some(stack) = &overlay.tun_stack {
+                if preferences.explicit_tun_stack() {
+                    tun["stack"] = json!(stack);
+                } else if let Some(tun) = tun.as_object_mut() {
+                    tun.remove("stack");
+                }
+            }
+            if let Some(addresses) = &overlay.tun_addresses {
+                tun["address"] = json!(addresses);
+            }
+            if let Some(auto_route) = overlay.tun_auto_route {
+                tun["auto_route"] = json!(auto_route);
+                set_underlay = auto_route;
+            }
+            if let Some(auto_redirect) = overlay.tun_auto_redirect {
+                tun["auto_redirect"] =
+                    json!(auto_redirect && tun["auto_route"] == true && cfg!(target_os = "linux"));
+            } else if overlay.tun_auto_route == Some(false) && tun["auto_redirect"] == true {
+                tun["auto_redirect"] = json!(false);
+            }
+            set_underlay &= tun["auto_route"] == true;
+        }
+        for tun in inbounds
             .iter_mut()
-            .find(|item| item["type"] == "mixed")
-            .context("Raw configuration has no mixed inbound")?;
-        mixed["listen"] = json!(if preferences.allow_lan {
-            "0.0.0.0"
-        } else {
-            "127.0.0.1"
-        });
-    } else if preferences.tun {
-        if !inbounds.iter().any(|item| item["type"] == "tun") {
-            inbounds.push(tun_inbound(preferences));
+            .filter(|inbound| inbound["type"] == "tun")
+        {
+            filter_ipv6_if_requested(tun, preferences)?;
         }
-        if preferences.tun_auto_route && config["route"]["auto_detect_interface"].is_null() {
-            config["route"]["auto_detect_interface"] = json!(true);
-        }
-    } else {
-        inbounds.retain(|item| item["type"] != "tun");
     }
-    rendered.bytes = serde_json::to_vec_pretty(&config)?;
+    if set_underlay {
+        configure_underlay(config)?;
+    }
+    if let Some(port) = overlay.api_port {
+        let has_address = config
+            .pointer("/experimental/clash_api/external_controller")
+            .and_then(Value::as_str)
+            .is_some_and(|address| !address.is_empty());
+        if !has_address {
+            inject_api(config, preferences)?;
+        }
+        let controller = &mut config["experimental"]["clash_api"]["external_controller"];
+        let (host, _) = controller
+            .as_str()
+            .and_then(|address| address.rsplit_once(':'))
+            .context("Raw Clash API controller requires a host and port")?;
+        *controller = json!(format!("{host}:{port}"));
+    }
     Ok(())
 }
 
-fn tun_inbound(preferences: &Preferences) -> Value {
-    json!({
-        "type":"tun", "tag":"tun", "address":["172.19.0.1/30","fdfe:dcba:9876::1/126"],
-        "stack": preferences.tun_stack, "mtu":preferences.tun_mtu, "auto_route":preferences.tun_auto_route
-    })
+fn configure_underlay(config: &mut Value) -> Result<()> {
+    if config["route"].is_null() {
+        config["route"] = json!({});
+    }
+    let route = config["route"]
+        .as_object_mut()
+        .context("Raw configuration route must be an object")?;
+    if route
+        .get("auto_detect_interface")
+        .is_none_or(Value::is_null)
+        && route.get("default_interface").is_none_or(Value::is_null)
+    {
+        route.insert("auto_detect_interface".into(), json!(true));
+    }
+    Ok(())
+}
+
+fn tun_inbound_base(preferences: &Preferences) -> Value {
+    let mut tun = json!({
+        "type": "tun",
+        "tag": "tun",
+        "address": preferences.tun_addresses,
+        "mtu": preferences.tun_mtu,
+        "auto_route": preferences.tun_auto_route
+    });
+    if preferences.explicit_tun_stack() {
+        tun["stack"] = json!(preferences.tun_stack);
+    }
+    if preferences.tun_auto_redirect {
+        tun["auto_redirect"] = json!(true);
+    }
+    tun
+}
+
+fn tun_inbound(preferences: &Preferences) -> Result<Value> {
+    let mut tun = tun_inbound_base(preferences);
+    filter_ipv6_if_requested(&mut tun, preferences)?;
+    Ok(tun)
+}
+
+fn filter_ipv6_if_requested(tun: &mut Value, preferences: &Preferences) -> Result<()> {
+    if preferences.tun_filter_ipv6 && super::network::ipv6_disabled(tun["interface_name"].as_str())
+    {
+        filter_ipv6(tun)?;
+    }
+    Ok(())
+}
+
+fn filter_ipv6(tun: &mut Value) -> Result<()> {
+    let is_ipv6 = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|prefix| prefix.split_once('/'))
+            .is_some_and(|(address, _)| address.parse::<std::net::Ipv6Addr>().is_ok())
+    };
+    if let Some(addresses) = tun["address"].as_array_mut() {
+        addresses.retain(|address| !is_ipv6(address));
+        ensure!(
+            !addresses.is_empty(),
+            "IPv6 filtering removed all TUN addresses"
+        );
+    } else {
+        ensure!(
+            !is_ipv6(&tun["address"]),
+            "IPv6 filtering removed the only TUN address"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_jsonc_supports_runtime_overlays_and_preview_without_touching_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.jsonc");
+        let original = br#"{
+            // Keep the original comment and native options.
+            "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":2080}],
+            "route":{"auto_detect_interface":false},
+        }"#;
+        fs::write(&path, original).unwrap();
+        let mut preferences = Preferences::default();
+        let before = preferences.network();
+        let mut after = before.clone();
+        after.tun = true;
+        after.allow_lan = true;
+        preferences.update_network(&before, &after, true).unwrap();
+        let rendered = render_raw(&path, true, &preferences).unwrap();
+        let value = super::super::parse_native_json(&rendered.bytes).unwrap();
+        assert_eq!(value["inbounds"][0]["listen"], "0.0.0.0");
+        assert_eq!(value["inbounds"][1]["type"], "tun");
+        assert_eq!(value["route"]["auto_detect_interface"], false);
+        assert_eq!(
+            value["experimental"]["clash_api"]["external_controller"],
+            "127.0.0.1:9090"
+        );
+        assert!(redact_config(original).is_ok());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn raw_overlay_rejects_bad_route_shape_without_mutating_candidate() {
+        let bytes = br#"{"route":"invalid"}"#;
+        let mut preferences = Preferences::default();
+        let before = preferences.network();
+        let mut after = before.clone();
+        after.tun = true;
+        preferences.update_network(&before, &after, true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.json");
+        fs::write(&path, bytes).unwrap();
+        assert!(render_raw(&path, false, &preferences).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn native_tun_options_survive_disable_enable_and_mixed_port_updates() {
+        let bytes = br#"{
+            // The external source is the baseline every time.
+            "inbounds":[
+                {"type":"mixed","listen":"127.0.0.1","listen_port":2080},
+                {"type":"tun","tag":"site-tun","interface_name":"custom", "mtu":1403,"address":["198.18.4.1/30"],"auto_route":true}
+            ],
+            "experimental":{"clash_api":{"external_controller":"[::1]:9090","secret":"fixture"}}
+        }"#;
+        let mut preferences = Preferences::default();
+        let compile = |prefs: &Preferences| {
+            render_raw_bytes(bytes.to_vec(), ".".into(), false, prefs).unwrap()
+        };
+        let before = network_settings(&compile(&preferences), &preferences);
+        assert_eq!(before.tun_addresses, ["198.18.4.1/30"]);
+        let mut off = before.clone();
+        off.tun = false;
+        off.api_port = 9195;
+        off.mixed_port = 2095;
+        preferences.update_network(&before, &off, true).unwrap();
+        let disabled = compile(&preferences);
+        assert_eq!(network_settings(&disabled, &preferences).mixed_port, 2095);
+        assert!(!network_settings(&disabled, &preferences).tun);
+
+        let mut on = off.clone();
+        on.tun = true;
+        preferences.update_network(&off, &on, true).unwrap();
+        let restored = super::super::parse_native_json(&compile(&preferences).bytes).unwrap();
+        let original = super::super::parse_native_json(bytes).unwrap();
+        assert_eq!(restored["inbounds"][1], original["inbounds"][1]);
+        assert_eq!(restored["inbounds"][0]["listen_port"], 2095);
+        assert_eq!(
+            restored["experimental"]["clash_api"]["external_controller"],
+            "[::1]:9195"
+        );
+        assert_eq!(restored["experimental"]["clash_api"]["secret"], "fixture");
+        assert_eq!(preferences.mixed_port, 2080);
+        assert_eq!(preferences.api_port, 9090);
+    }
+
+    #[test]
+    fn raw_profile_without_mixed_inbound_accepts_existing_local_override() {
+        let mut preferences = Preferences::default();
+        let before = preferences.network();
+        let mut after = before.clone();
+        after.allow_lan = true;
+        after.mixed_port = 2081;
+        preferences.update_network(&before, &after, true).unwrap();
+        let rendered = render_raw_bytes(
+            br#"{"inbounds":[{"type":"socks","listen":"127.0.0.1","listen_port":1080}]}"#.to_vec(),
+            ".".into(),
+            false,
+            &preferences,
+        )
+        .unwrap();
+        assert!(!has_mixed(&rendered));
+        let config = super::super::parse_native_json(&rendered.bytes).unwrap();
+        assert_eq!(config["inbounds"][0]["listen_port"], 1080);
+    }
+
+    #[test]
+    fn native_api_port_needs_no_default_mixed_listener_in_reserve() {
+        let bytes = br#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#;
+        let mut preferences = Preferences::default();
+        let source = render_raw_bytes(bytes.to_vec(), ".".into(), false, &preferences).unwrap();
+        let before = network_settings(&source, &preferences);
+        assert_eq!(before.mixed_port, 0);
+        let after = super::super::NetworkSettings {
+            api_port: preferences.mixed_port,
+            ..before.clone()
+        };
+        preferences.update_network(&before, &after, true).unwrap();
+        let rendered = render_raw_bytes(bytes.to_vec(), ".".into(), false, &preferences).unwrap();
+        assert_eq!(network_settings(&rendered, &preferences), after);
+    }
+
+    #[test]
+    fn supported_kernel_stacks_and_ipv6_filtering_preserve_an_ipv4_address() {
+        let mut preferences = Preferences {
+            tun_stack: "gvisor".into(),
+            ..Preferences::default()
+        };
+        assert_eq!(tun_inbound_base(&preferences)["stack"], "gvisor");
+        preferences.kernel_version = super::super::KernelVersion::parse("1.15.0");
+        assert!(tun_inbound_base(&preferences).get("stack").is_none());
+        let mut tun = json!({"address":["198.18.0.1/30","fdfe:dcba:9876::1/126"]});
+        filter_ipv6(&mut tun).unwrap();
+        assert_eq!(tun["address"], json!(["198.18.0.1/30"]));
+        assert!(filter_ipv6(&mut json!({"address":"fdfe::1/126"})).is_err());
+        let before = preferences.network();
+        let mut after = before.clone();
+        after.tun_stack = "mixed".into();
+        assert!(preferences.update_network(&before, &after, false).is_err());
+    }
 
     fn templates() -> Templates {
         Templates {

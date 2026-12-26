@@ -15,7 +15,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 trait ProcessTree: Sized {
     fn initialize() -> io::Result<()>;
     fn spawn(command: &mut Command, detached: bool) -> io::Result<(Child, Self)>;
-    fn poll_exit(&self, child: &mut Child) -> io::Result<Option<ExitStatus>>;
+    fn has_exited(&self, child: &mut Child) -> io::Result<bool>;
     fn request_stop(&self, child: &Child) -> io::Result<()>;
     fn kill(&self, child: &Child) -> io::Result<()>;
     fn reap(&self, child: &Child) -> io::Result<()>;
@@ -26,9 +26,26 @@ pub fn initialize() -> io::Result<()> {
     platform::NativeTree::initialize()
 }
 
-pub struct Process {
+struct ActiveChild {
     child: Child,
     tree: platform::NativeTree,
+}
+
+impl ActiveChild {
+    fn kill_and_reap(mut self) -> io::Result<ExitStatus> {
+        if self.tree.kill(&self.child).is_err() {
+            self.child.kill()?;
+        }
+        let status = self.child.wait()?;
+        self.tree.reap(&self.child)?;
+        Ok(status)
+    }
+}
+
+pub struct Process {
+    id: u32,
+    active: Option<ActiveChild>,
+    reaper: Option<tokio::sync::oneshot::Receiver<io::Result<ExitStatus>>>,
     status: Option<ExitStatus>,
     #[cfg(target_os = "linux")]
     preserve: bool,
@@ -56,8 +73,9 @@ impl Process {
     fn spawn_with_session(command: &mut Command, detached: bool) -> io::Result<Self> {
         let (child, tree) = platform::NativeTree::spawn(command, detached)?;
         Ok(Self {
-            child,
-            tree,
+            id: child.id(),
+            active: Some(ActiveChild { child, tree }),
+            reaper: None,
             status: None,
             #[cfg(target_os = "linux")]
             preserve: false,
@@ -71,8 +89,9 @@ impl Process {
 
     pub fn pipes(&mut self) -> io::Result<(ChildStdout, ChildStderr)> {
         let missing_pipe = || io::Error::other("child process output pipe is missing");
-        let stdout = self.child.stdout.take().ok_or_else(missing_pipe)?;
-        let stderr = self.child.stderr.take().ok_or_else(missing_pipe)?;
+        let child = &mut self.active.as_mut().ok_or_else(missing_pipe)?.child;
+        let stdout = child.stdout.take().ok_or_else(missing_pipe)?;
+        let stderr = child.stderr.take().ok_or_else(missing_pipe)?;
         Ok((
             ChildStdout::from_std(stdout)?,
             ChildStderr::from_std(stderr)?,
@@ -80,29 +99,57 @@ impl Process {
     }
 
     pub fn id(&self) -> u32 {
-        self.child.id()
+        self.id
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn reload(&mut self) -> io::Result<()> {
-        if self.poll_exit()?.is_some() {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| io::Error::other("sing-box already exited"))?;
+        if active.tree.has_exited(&mut active.child)? {
             return Err(io::Error::other("sing-box already exited"));
         }
-        if unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGHUP) } == -1 {
+        if unsafe { libc::kill(self.id as libc::pid_t, libc::SIGHUP) } == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
     pub fn resident_bytes(&self) -> Option<u64> {
-        self.tree.resident_bytes(&self.child)
+        let active = self.active.as_ref()?;
+        active.tree.resident_bytes(&active.child)
     }
 
     pub fn poll_exit(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.status.is_none() {
-            self.status = self.tree.poll_exit(&mut self.child)?;
+        if self.status.is_some() {
+            return Ok(self.status);
         }
-        Ok(self.status)
+        if let Some(active) = &mut self.active {
+            if !active.tree.has_exited(&mut active.child)? {
+                return Ok(None);
+            }
+            self.begin_reaping()?;
+        }
+        if self.status.is_some() {
+            return Ok(self.status);
+        }
+        let reaper = self
+            .reaper
+            .as_mut()
+            .ok_or_else(|| io::Error::other("child reaper unavailable"))?;
+        match reaper.try_recv() {
+            Ok(result) => {
+                self.reaper = None;
+                self.status = Some(result?);
+                Ok(self.status)
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                Err(io::Error::other("child reaper failed"))
+            }
+        }
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -115,26 +162,29 @@ impl Process {
     }
 
     pub async fn stop(&mut self) -> io::Result<()> {
-        if self.poll_exit()?.is_some() {
-            return Ok(());
-        }
-
-        if self.tree.request_stop(&self.child).is_ok()
+        if let Some(active) = &self.active
+            && active.tree.request_stop(&active.child).is_ok()
             && let Ok(result) = time::timeout(STOP_TIMEOUT, self.wait()).await
         {
             return result.map(|_| ());
         }
-        self.terminate()
+        self.begin_reaping()?;
+        time::timeout(STOP_TIMEOUT, self.wait()).await?.map(|_| ())
     }
 
-    fn terminate(&mut self) -> io::Result<()> {
-        if self.status.is_none() {
-            if self.tree.kill(&self.child).is_err() {
-                self.child.kill()?;
-            }
-            let status = self.child.wait()?;
-            self.status = Some(status);
-            self.tree.reap(&self.child)?;
+    fn begin_reaping(&mut self) -> io::Result<()> {
+        let Some(active) = self.active.take() else {
+            return Ok(());
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Keep ownership of the child and its private process group until every wait finishes.
+            let (result, reaper) = tokio::sync::oneshot::channel();
+            self.reaper = Some(reaper);
+            runtime.spawn_blocking(move || {
+                let _ = result.send(active.kill_and_reap());
+            });
+        } else {
+            self.status = Some(active.kill_and_reap()?);
         }
         Ok(())
     }
@@ -146,7 +196,7 @@ impl Drop for Process {
         if self.preserve {
             return;
         }
-        let _ = self.terminate();
+        let _ = self.begin_reaping();
     }
 }
 
@@ -200,7 +250,7 @@ mod platform {
             Ok((command.spawn()?, Self))
         }
 
-        fn poll_exit(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+        fn has_exited(&self, child: &mut Child) -> io::Result<bool> {
             // Observe exit without reaping so the group ID cannot be reused before cleanup.
             let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
             let result = unsafe {
@@ -213,20 +263,12 @@ mod platform {
             };
             if result == -1 {
                 let error = io::Error::last_os_error();
-                return if error.kind() == io::ErrorKind::Interrupted {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(error);
             }
-            if unsafe { info.assume_init().si_pid() } == 0 {
-                return Ok(None);
-            }
-
-            self.kill(child)?;
-            let status = child.wait()?;
-            self.reap(child)?;
-            Ok(Some(status))
+            Ok(unsafe { info.assume_init().si_pid() } != 0)
         }
 
         fn request_stop(&self, child: &Child) -> io::Result<()> {
@@ -390,12 +432,8 @@ mod platform {
             Ok((child, tree))
         }
 
-        fn poll_exit(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
-            let status = child.try_wait()?;
-            if status.is_some() {
-                self.kill(child)?;
-            }
-            Ok(status)
+        fn has_exited(&self, child: &mut Child) -> io::Result<bool> {
+            Ok(child.try_wait()?.is_some())
         }
 
         fn request_stop(&self, child: &Child) -> io::Result<()> {

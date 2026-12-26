@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  rust:
+    name: Format, lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustc +stable --version
+      - name: Check Rust and mock API tests
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked
+      - name: Check packaging scripts
+        run: |
+          bash -n packaging/deb/build.sh
+          bash -n tests/deb-lifecycle.sh
+          sh -n tests/ci-kernel.sh
+          shellcheck packaging/deb/build.sh tests/deb-lifecycle.sh tests/ci-kernel.sh
+      - name: Bundle the CLI and unit test executable
+        run: |
+          cargo +stable build --locked --bin boxtui
+          cargo +stable test --locked --no-run --message-format=json > "$RUNNER_TEMP/boxtui-test-artifacts.json"
+          test_binary=$(python3 -c '
+          import json, sys
+          outputs = (json.loads(line) for line in sys.stdin)
+          paths = [
+              item["executable"] for item in outputs
+              if item["reason"] == "compiler-artifact" and item["target"]["name"] == "boxtui"
+              and item["profile"]["test"] and item["executable"]
+          ]
+          if len(paths) != 1:
+              sys.exit("Expected one boxtui test executable")
+          print(paths[0])
+          ' < "$RUNNER_TEMP/boxtui-test-artifacts.json")
+          mkdir -p "$RUNNER_TEMP/boxtui-ci"
+          strip --strip-debug -o "$RUNNER_TEMP/boxtui-ci/boxtui" target/debug/boxtui
+          strip --strip-debug -o "$RUNNER_TEMP/boxtui-ci/boxtui-tests" "$test_binary"
+          tar -C "$RUNNER_TEMP/boxtui-ci" -czf "$RUNNER_TEMP/boxtui-ci.tar.gz" boxtui boxtui-tests
+      - name: Build and inspect a Debian package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          architecture=$(dpkg --print-architecture)
+          package_dir="$RUNNER_TEMP/boxtui-deb"
+          bash packaging/deb/build.sh "$RUNNER_TEMP/boxtui-ci/boxtui" "$version" "$architecture" "$package_dir" .
+          package="$package_dir/boxtui_${version}_${architecture}.deb"
+          test "$(dpkg-deb --field "$package" Package)" = boxtui
+          test "$(dpkg-deb --field "$package" Architecture)" = "$architecture"
+          dpkg-deb --extract "$package" "$package_dir/content"
+          "$package_dir/content/usr/bin/boxtui" --version | grep -Fx "boxtui $version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: boxtui-ci
+          path: ${{ runner.temp }}/boxtui-ci.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  kernel:
+    name: sing-box ${{ matrix.version }}
+    needs: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '1.12.20'
+            sha256: 31159526f9640820c64cffe734ac2f5a260da05c205eb84204c6c91234f9d9eb
+          - version: '1.13.5'
+            sha256: 645d2f30bc984177dc48c749d2e856ccad915df412dc364ca0b312385b3ef255
+          - version: '1.14.10'
+            sha256: 735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: boxtui-ci
+          path: ${{ runner.temp }}/boxtui-ci
+      - name: Check generated configurations and managed sessions
+        env:
+          CORE_VERSION: ${{ matrix.version }}
+          CORE_SHA256: ${{ matrix.sha256 }}
+        run: |
+          bundle="$RUNNER_TEMP/boxtui-ci"
+          tar -C "$bundle" -xzf "$bundle/boxtui-ci.tar.gz"
+          sh tests/ci-kernel.sh "$CORE_VERSION" "$CORE_SHA256" "$bundle/boxtui-tests" "$bundle/boxtui"

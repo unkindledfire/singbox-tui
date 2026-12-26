@@ -1,8 +1,10 @@
 mod clash_api;
 mod config;
 mod core;
+mod doctor;
 mod management;
 mod platform;
+mod privacy;
 mod sub;
 mod ui;
 
@@ -19,9 +21,18 @@ use core::ExitMode;
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
-    let result = match config::load(config::Cli::parse()) {
-        Ok(settings) => run(settings).await,
-        Err(error) => Err(error),
+    let cli = config::Cli::parse();
+    let result = match cli.command {
+        Some(config::CliCommand::Doctor) => match config::inspect(cli) {
+            Ok(settings) => doctor::diagnose(settings)
+                .await
+                .map(|report| print!("{report}")),
+            Err(error) => Err(error),
+        },
+        None => match config::load(cli) {
+            Ok(settings) => run(settings).await,
+            Err(error) => Err(error),
+        },
     };
 
     match result {
@@ -47,27 +58,14 @@ async fn run(settings: config::Settings) -> Result<()> {
         default_hook(info);
     }));
 
-    let config_path = settings.config_path.clone();
     let (runtime_commands, runtime_rx) = mpsc::channel(32);
     let (runtime_events, runtime_event_rx) = mpsc::channel(256);
     let (lifecycle, lifecycle_rx) = mpsc::channel(16);
     let (management_commands, management_rx) = mpsc::channel(32);
     let (management_events, management_event_rx) = mpsc::channel(32);
-    let options = management::runtime_options(&settings);
-    let mut services = ui::Services::new(
-        runtime_commands.clone(),
-        runtime_event_rx,
-        management_commands.clone(),
-        management_event_rx,
-    );
-    let mut controller = tokio::spawn(clash_api::run(
-        runtime_rx,
-        lifecycle_rx,
-        runtime_events,
-        options,
-    ));
     let (ready, attached) = oneshot::channel();
-    let manager_settings = settings.clone();
+    let (restored, restored_rx) = mpsc::unbounded_channel();
+    let mut manager_settings = settings.clone();
     let mut worker = tokio::spawn(core::run(
         settings,
         command_rx,
@@ -75,9 +73,13 @@ async fn run(settings: config::Settings) -> Result<()> {
         shutdown_rx,
         lifecycle,
         ready,
+        restored,
     ));
-    let attached = match attached.await {
-        Ok(attached) => attached,
+    let core::Ready {
+        rendered,
+        recovered,
+    } = match attached.await {
+        Ok(ready) => ready,
         Err(_) => {
             return worker
                 .await
@@ -85,13 +87,38 @@ async fn run(settings: config::Settings) -> Result<()> {
                 .map(|_| ());
         }
     };
+    if recovered {
+        let explicit = manager_settings
+            .explicit_config
+            .then(|| manager_settings.config_path.clone());
+        manager_settings.reload()?;
+        if let Some(path) = explicit {
+            manager_settings.config_path = path;
+        }
+    }
+    let config_path = manager_settings.config_path.clone();
+    let mut services = ui::Services::new(
+        runtime_commands.clone(),
+        runtime_event_rx,
+        management_commands.clone(),
+        management_event_rx,
+        manager_settings.preferences.privacy_mask,
+    );
+    let options = management::runtime_options(&manager_settings);
+    let mut controller = tokio::spawn(clash_api::run(
+        runtime_rx,
+        lifecycle_rx,
+        runtime_events,
+        options,
+    ));
     let mut manager = tokio::spawn(management::run(
         manager_settings,
         management_rx,
         commands.clone(),
         runtime_commands,
         management_events,
-        attached,
+        rendered,
+        restored_rx,
     ));
     let mut event_rx = event_rx;
     let mut worker_result = None;

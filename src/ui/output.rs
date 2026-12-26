@@ -105,6 +105,13 @@ fn write_frames(size: mpsc::Sender<Rect>, mut frames: mpsc::Receiver<Vec<u8>>) -
     result.and(restoration)
 }
 
+pub(super) fn clipboard_sequence(mut frame: impl Write, selection: &str) -> io::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    // OSC 52 sends encoded text through the same differential frame queue as screen output.
+    write!(frame, "\x1b]52;c;{}\x07", STANDARD.encode(selection))
+}
+
 struct Screen {
     stdout: io::Stdout,
     active: bool,
@@ -171,5 +178,27 @@ impl Write for FrameBytes {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    use super::*;
+
+    #[test]
+    fn osc_clipboard_contains_only_encoded_selection() {
+        let mut frame = Vec::new();
+        let text = "日志\n\x1b]52;c;bad\x07";
+        clipboard_sequence(&mut frame, text).unwrap();
+        let frame = std::str::from_utf8(&frame).unwrap();
+        let payload = frame
+            .strip_prefix("\x1b]52;c;")
+            .unwrap()
+            .strip_suffix('\x07')
+            .unwrap();
+        assert_eq!(STANDARD.decode(payload).unwrap(), text.as_bytes());
+        assert!(!payload.contains(['\x1b', '\x07']));
     }
 }

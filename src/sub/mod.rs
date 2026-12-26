@@ -8,7 +8,9 @@ mod yaml;
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    future::Future,
     io::{self, Write},
+    net::SocketAddr,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,11 +18,16 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::config::profiles::Rendered;
 use tempfile::NamedTempFile;
 use url::Url;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
+const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+const PROXY_ATTEMPT: Duration = Duration::from_secs(8);
+const LOCAL_DISCOVERY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,6 +51,8 @@ pub struct Subscription {
     pub nodes: Vec<Value>,
     pub usage: Option<Usage>,
     pub updated_at: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_validation: bool,
     #[serde(skip)]
     pub last_attempt: Option<u64>,
 }
@@ -63,6 +72,7 @@ impl Default for Subscription {
             nodes: Vec::new(),
             usage: None,
             updated_at: None,
+            needs_validation: false,
             last_attempt: None,
         }
     }
@@ -139,7 +149,20 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert(&mut self, index: Option<usize>, mut source: Subscription) -> Result<()> {
+    pub fn upsert(&mut self, index: Option<usize>, source: Subscription) -> Result<()> {
+        self.put(index, source, true)
+    }
+
+    pub fn replace_fetched(&mut self, index: usize, source: Subscription) -> Result<()> {
+        self.put(Some(index), source, false)
+    }
+
+    fn put(
+        &mut self,
+        index: Option<usize>,
+        mut source: Subscription,
+        preserve_cache: bool,
+    ) -> Result<()> {
         source.name = source.name.trim().to_owned();
         source.url = source.url.trim().to_owned();
         ensure!(!source.name.is_empty(), "subscription name is empty");
@@ -156,16 +179,20 @@ impl Store {
                 .subscriptions
                 .get_mut(index)
                 .context("subscription no longer exists")?;
-            if source.url == existing.url {
-                source.nodes.clone_from(&existing.nodes);
-                source.usage = existing.usage;
-                source.updated_at = existing.updated_at;
-                source.last_attempt = existing.last_attempt;
-            } else {
-                source.nodes.clear();
-                source.usage = None;
-                source.updated_at = None;
-                source.last_attempt = None;
+            if preserve_cache {
+                if source.url == existing.url {
+                    source.nodes.clone_from(&existing.nodes);
+                    source.usage = existing.usage;
+                    source.updated_at = existing.updated_at;
+                    source.needs_validation = existing.needs_validation;
+                    source.last_attempt = existing.last_attempt;
+                } else {
+                    source.nodes.clear();
+                    source.usage = None;
+                    source.updated_at = None;
+                    source.needs_validation = false;
+                    source.last_attempt = None;
+                }
             }
             *existing = source;
         } else {
@@ -199,7 +226,7 @@ impl Store {
         occupied.extend(
             self.subscriptions
                 .iter()
-                .filter(|existing| existing.enabled)
+                .filter(|existing| existing.enabled && !existing.needs_validation)
                 .filter_map(|existing| existing.outbounds().ok())
                 .flatten()
                 .filter_map(|node| node["tag"].as_str().map(str::to_owned)),
@@ -226,13 +253,18 @@ impl Store {
         Ok(count)
     }
 
-    pub async fn refresh(&mut self, index: usize) -> Result<()> {
+    pub async fn refresh(
+        &mut self,
+        index: usize,
+        bootstrap: Option<&str>,
+        mixed: impl Future<Output = Option<SocketAddr>>,
+    ) -> Result<()> {
         let source = self
             .subscriptions
             .get_mut(index)
             .context("subscription no longer exists")?;
         source.last_attempt = Some(timestamp());
-        let (nodes, usage) = source.fetch().await?;
+        let (nodes, usage) = source.fetch(bootstrap, mixed).await?;
         source.nodes = nodes;
         source.usage = usage;
         source.updated_at = Some(timestamp());
@@ -248,10 +280,68 @@ impl Store {
             .collect()
     }
 
+    pub fn probe_config(
+        &self,
+        index: usize,
+        working_dir: &Path,
+        dns: Value,
+        default_resolver: Option<Value>,
+    ) -> Result<Rendered> {
+        let source = self
+            .subscriptions
+            .get(index)
+            .context("subscription no longer exists")?;
+        source.outbounds()?;
+        let mut unfiltered = source.clone();
+        unfiltered.include = None;
+        unfiltered.exclude = None;
+        let mut outbounds = unfiltered.outbounds()?;
+        outbounds.extend(self.local_nodes.iter().cloned());
+        for (i, existing) in self.subscriptions.iter().enumerate() {
+            if i != index && existing.enabled && !existing.needs_validation {
+                outbounds.extend(existing.outbounds()?);
+            }
+        }
+        outbounds.extend(["direct", "proxy", "auto"].map(|tag| json!({"type":"direct","tag":tag})));
+        let mut tags = HashSet::new();
+        for node in &outbounds {
+            let tag = node["tag"].as_str().context("missing outbound tag")?;
+            ensure!(tags.insert(tag), "duplicate or reserved outbound tag");
+        }
+        for node in &outbounds {
+            let members = node["outbounds"].as_array().into_iter().flatten();
+            for reference in [node["detour"].as_str(), node["default"].as_str()]
+                .into_iter()
+                .chain(members.map(Value::as_str))
+                .flatten()
+                .filter(|reference| !reference.is_empty())
+            {
+                ensure!(
+                    tags.contains(reference),
+                    "outbound references a missing tag"
+                );
+            }
+        }
+        let mut value = json!({
+            "outbounds": outbounds,
+            "dns": dns,
+            "route": {"final":"direct"}
+        });
+        if let Some(resolver) = default_resolver {
+            value["route"]["default_domain_resolver"] = resolver;
+        }
+        Ok(Rendered {
+            bytes: serde_json::to_vec(&value)?,
+            working_dir: working_dir.to_owned(),
+        })
+    }
+
     pub fn active_outbounds(&self, selected: &[String]) -> Result<Vec<Value>> {
         let mut nodes = self.local_nodes.clone();
         for source in self.subscriptions.iter().filter(|source| {
-            source.enabled && (selected.is_empty() || selected.contains(&source.name))
+            source.enabled
+                && !source.needs_validation
+                && (selected.is_empty() || selected.contains(&source.name))
         }) {
             nodes.extend(source.outbounds()?);
         }
@@ -299,26 +389,83 @@ impl Subscription {
             })
     }
 
-    async fn fetch(&self) -> Result<(Vec<Value>, Option<Usage>)> {
+    async fn fetch(
+        &self,
+        bootstrap: Option<&str>,
+        mixed: impl Future<Output = Option<SocketAddr>>,
+    ) -> Result<(Vec<Value>, Option<Usage>)> {
         self.validate()?;
         let url = remote_url(&self.url, &["http", "https"])?;
+        tokio::time::timeout(FETCH_DEADLINE, async {
+            if let Some(proxy) = &self.proxy {
+                return self.fetch_via(&url, Some(proxy), FETCH_DEADLINE).await;
+            }
+
+            let mut failures = Vec::new();
+            if let Some(proxy) = bootstrap {
+                match self.try_proxy(&url, proxy).await {
+                    Ok(result) => return Ok(result),
+                    Err(error) => failures.push(format!("bootstrap proxy: {error:#}")),
+                }
+            }
+
+            if let Ok(Some(address)) = tokio::time::timeout(LOCAL_DISCOVERY, mixed).await
+                && address.ip().is_loopback()
+            {
+                let proxy = format!("http://{address}");
+                if bootstrap != Some(proxy.as_str()) {
+                    match self.try_proxy(&url, &proxy).await {
+                        Ok(result) => return Ok(result),
+                        Err(error) => failures.push(format!("managed mixed proxy: {error:#}")),
+                    }
+                }
+            }
+
+            match self.fetch_via(&url, None, FETCH_DEADLINE).await {
+                Err(error) if !failures.is_empty() => {
+                    failures.push(format!("direct: {error:#}"));
+                    bail!("Subscription download failed · {}", failures.join(" · "))
+                }
+                result => result,
+            }
+        })
+        .await
+        .context("Subscription download timed out")?
+    }
+
+    async fn try_proxy(&self, url: &Url, proxy: &str) -> Result<(Vec<Value>, Option<Usage>)> {
+        tokio::time::timeout(
+            PROXY_ATTEMPT,
+            self.fetch_via(url, Some(proxy), PROXY_ATTEMPT),
+        )
+        .await
+        .context("Proxy attempt timed out")?
+    }
+
+    async fn fetch_via(
+        &self,
+        url: &Url,
+        proxy: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(Vec<Value>, Option<Usage>)> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .referer(false)
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::limited(5))
             .user_agent(
                 self.user_agent
                     .as_deref()
                     .unwrap_or(concat!("boxtui/", env!("CARGO_PKG_VERSION"))),
             );
-        if let Some(proxy) = &self.proxy {
+        if let Some(proxy) = proxy {
             builder =
                 builder.proxy(reqwest::Proxy::all(proxy).map_err(reqwest::Error::without_url)?);
         }
         let mut response = builder
-            .build()?
-            .get(url)
+            .build()
+            .map_err(reqwest::Error::without_url)?
+            .get(url.clone())
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
@@ -356,7 +503,7 @@ impl Subscription {
         Ok((nodes, usage))
     }
 
-    fn outbounds(&self) -> Result<Vec<Value>> {
+    pub fn outbounds(&self) -> Result<Vec<Value>> {
         let include = pattern(self.include.as_deref())?;
         let exclude = pattern(self.exclude.as_deref())?;
         let kept = |tag: &str| {

@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    cell::OnceCell,
     collections::VecDeque,
     path::PathBuf,
     time::{Duration, Instant},
@@ -11,12 +13,17 @@ use ratatui::layout::{Position, Rect};
 
 use super::{
     manage::Management,
-    runtime::{Runtime, normalized_level},
+    runtime::{Runtime, fuzzy_match, normalized_level},
 };
 use crate::core::{Command, Event, ExitMode, KernelState, LogStream, NoticeLevel};
-use crate::{clash_api, management};
+use crate::{clash_api, management, privacy};
 
 const LOG_CAPACITY: usize = 1_000;
+const LOG_BYTE_CAPACITY: usize = 512 * 1024;
+const LOG_LINE_BYTES: usize = 4 * 1024;
+const LOG_INPUT_BYTES: usize = 16 * 1024;
+const SEARCH_BYTES: usize = 1024;
+const CLIPBOARD_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -52,6 +59,8 @@ pub(super) enum Action {
     Send(Command),
     Runtime(clash_api::Command),
     Confirm(&'static str, clash_api::Command),
+    ConfirmOwned(String, clash_api::Command),
+    CopyLogs(String, bool),
     Manage(management::Command),
     Quit(ExitMode),
 }
@@ -102,7 +111,8 @@ pub(super) struct App {
     pub(super) runtime: Runtime,
     pub(super) management: Management,
     pub(super) hits: HitMap,
-    pub(super) confirm: Option<(&'static str, Action)>,
+    pub(super) confirm: Option<(Cow<'static, str>, Action)>,
+    pub(super) privacy_mask: bool,
     pub(super) help: bool,
     pub(super) toast: Option<Toast>,
 }
@@ -122,12 +132,27 @@ impl App {
             management: Management::default(),
             hits: HitMap::default(),
             confirm: None,
+            privacy_mask: false,
             help: false,
             toast: None,
         }
     }
 
     pub(super) fn runtime_event(&mut self, event: clash_api::Event) {
+        if matches!(event, clash_api::Event::Reset { .. })
+            && matches!(
+                &self.confirm,
+                Some((
+                    _,
+                    Action::Runtime(
+                        clash_api::Command::DisconnectMany(_)
+                            | clash_api::Command::Disconnect(None)
+                    )
+                ))
+            )
+        {
+            self.confirm = None;
+        }
         if let clash_api::Event::Log(log) = event {
             self.logs.push_level(&log.level, &log.payload);
         } else if let Some((level, text)) = self.runtime.event(event) {
@@ -135,7 +160,16 @@ impl App {
         }
     }
 
+    pub(super) fn set_privacy(&mut self, enabled: bool) {
+        self.privacy_mask = enabled;
+        self.runtime.privacy = enabled;
+        self.management.snapshot.privacy_mask = enabled;
+    }
+
     pub(super) fn management_event(&mut self, event: management::Event) {
+        if let management::Event::Snapshot(snapshot) = &event {
+            self.set_privacy(snapshot.privacy_mask);
+        }
         if let management::Event::SubscriptionImported { name, .. } = &event
             && self.pending_import_focus.as_ref() == Some(name)
         {
@@ -179,13 +213,37 @@ impl App {
         });
     }
 
-    pub(super) fn expire_notice(&mut self) {
+    pub(super) fn expire_notice(&mut self) -> bool {
         if self
             .toast
             .as_ref()
             .is_some_and(|notice| notice.expires <= Instant::now())
         {
             self.toast = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if self.page == Page::Logs && self.logs.searching {
+            let remaining = SEARCH_BYTES.saturating_sub(self.logs.query.len());
+            let text = display_text(&text[..text.floor_char_boundary(SEARCH_BYTES)]);
+            self.logs
+                .query
+                .push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+            self.logs.apply_query();
+        } else {
+            self.management.paste(text);
+        }
+    }
+
+    fn searching(&self) -> bool {
+        match self.page {
+            Page::Logs => self.logs.searching,
+            Page::Proxies => self.runtime.proxies.search.active,
+            Page::Connections => self.runtime.connections.search.active,
+            _ => false,
         }
     }
 
@@ -205,18 +263,37 @@ impl App {
         if key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !self.management.input_modal_open()
+            && !self.searching()
+            && self.confirm.is_none()
         {
             return Action::Quit(ExitMode::Stop);
         }
         if let Some(action) = self.management.modal_key(key) {
             return action;
         }
-        if let Some((_, action)) = self.confirm.take() {
-            return if matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter) {
-                action
-            } else {
-                Action::Continue
-            };
+        if self.confirm.is_some() {
+            if key.kind == KeyEventKind::Press
+                && matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && let Some((_, action)) = self.confirm.take()
+            {
+                return action;
+            }
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'N')) {
+                self.confirm = None;
+            }
+            return Action::Continue;
+        }
+        if self.searching() {
+            match self.page {
+                Page::Logs => self.logs.search_key(key),
+                Page::Proxies => self.runtime.proxy_search_key(key),
+                Page::Connections => self.runtime.connections.search_key(key),
+                _ => (),
+            }
+            return Action::Continue;
         }
         if self.help {
             match key.code {
@@ -227,24 +304,10 @@ impl App {
             }
             return Action::Continue;
         }
-        if self.page == Page::Logs && self.logs.searching {
-            self.logs.search_key(key);
-            return Action::Continue;
-        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            return Action::Continue;
-        }
-        if self.page == Page::Proxies && self.runtime.proxies.search.active {
-            self.runtime.proxies.search.key(key);
-            self.runtime.proxies.node = Default::default();
-            return Action::Continue;
-        }
-        if self.page == Page::Connections && self.runtime.connections.search.active {
-            self.runtime.connections.search.key(key);
-            self.runtime.connections.cursor = Default::default();
             return Action::Continue;
         }
         match key.code {
@@ -273,8 +336,22 @@ impl App {
             KeyCode::Tab | KeyCode::Char('l') => self.page = self.page.adjacent(true),
             KeyCode::BackTab | KeyCode::Char('h') => self.page = self.page.adjacent(false),
             KeyCode::Char('?') => self.help = true,
+            KeyCode::F(2) if key.kind == KeyEventKind::Press => return self.management.diagnose(),
+            KeyCode::F(8) if key.kind == KeyEventKind::Press => {
+                return Action::Manage(management::Command::TogglePrivacy);
+            }
+            KeyCode::Char('C') if self.page == Page::Logs && key.kind == KeyEventKind::Press => {
+                let (text, truncated) = self.logs.clipboard(self.privacy_mask);
+                if text.is_empty() {
+                    self.notify(NoticeLevel::Info, "No matching logs to copy".into());
+                    return Action::Continue;
+                }
+                return Action::CopyLogs(text, truncated);
+            }
             KeyCode::Char('E') if self.page == Page::Logs => {
-                return Action::Manage(management::Command::ExportLogs(self.logs.export()));
+                return Action::Manage(management::Command::ExportLogs(
+                    self.logs.export(self.privacy_mask),
+                ));
             }
             code if self.page == Page::Logs => self.logs.key(code),
             code if self.page == Page::Proxies => return self.runtime.proxy_key(code),
@@ -301,7 +378,7 @@ impl App {
         }
         if download {
             self.confirm = Some((
-                "Download or update the official sing-box kernel?",
+                "Download or update the official sing-box kernel?".into(),
                 Action::Manage(management::Command::InstallUpdate),
             ));
             Action::Continue
@@ -311,7 +388,11 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Action {
-        if self.help || self.confirm.is_some() || self.management.modal.is_some() {
+        if self.help
+            || self.confirm.is_some()
+            || self.management.modal.is_some()
+            || self.searching()
+        {
             return Action::Continue;
         }
         match mouse.kind {
@@ -351,12 +432,37 @@ pub(super) struct LogLine {
     pub(super) level: String,
     pub(super) text: String,
     lowercase: String,
+    masked: OnceCell<String>,
+    conceal: bool,
     serial: u64,
+}
+
+impl LogLine {
+    pub(super) fn display(&self, privacy_mask: bool) -> &str {
+        if privacy_mask {
+            if self.conceal {
+                privacy::HIDDEN
+            } else {
+                self.masked.get_or_init(|| privacy::mask(&self.text))
+            }
+        } else {
+            &self.text
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        // Charge for the lazily masked display copy even before it is used.
+        self.label.len()
+            + self.level.len()
+            + self.text.len().saturating_mul(5)
+            + self.lowercase.len()
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Logs {
     entries: VecDeque<LogLine>,
+    bytes: usize,
     offset: usize,
     rows: usize,
     pub(super) horizontal: u16,
@@ -366,44 +472,62 @@ pub(super) struct Logs {
     pub(super) level: Option<&'static str>,
     filter: String,
     serial: u64,
+    privacy_streams: [privacy::Continuation; 3],
 }
 
 impl Logs {
     fn push(&mut self, stream: LogStream, text: &str) {
-        let label = match stream {
-            LogStream::Stdout => "stdout",
-            LogStream::Stderr => "stderr",
+        let (label, source) = match stream {
+            LogStream::Stdout => ("stdout", 0),
+            LogStream::Stderr => ("stderr", 1),
         };
-        self.push_labeled(label, "", text);
+        self.push_labeled(label, "", text, source);
     }
 
     fn push_level(&mut self, level: &str, text: &str) {
-        let level = display_text(level).to_lowercase();
+        let level = display_text(&level[..level.floor_char_boundary(32)]).to_lowercase();
         let level = normalized_level(&level);
-        self.push_labeled(level, level, text);
+        self.push_labeled(level, level, text, 2);
     }
 
-    fn push_labeled(&mut self, label: &str, level: &str, text: &str) {
-        let text = management::redact_log(&display_text(text), "");
+    fn push_labeled(&mut self, label: &str, level: &str, text: &str, source: usize) {
+        let raw_end = text.floor_char_boundary(LOG_INPUT_BYTES);
+        let truncated = raw_end < text.len();
+        let text = display_text(&text[..raw_end]);
+        let conceal = self.privacy_streams[source].conceal(&text);
+        let mut text = management::redact_log(&text, "");
+        if text.len() > LOG_LINE_BYTES || truncated {
+            text.truncate(text.floor_char_boundary(LOG_LINE_BYTES - '…'.len_utf8()));
+            text.push('…');
+        }
         let lowercase = text.to_lowercase();
         if self.pause_at.is_none()
             && self.offset > 0
-            && lowercase.contains(&self.filter)
+            && fuzzy_match(&lowercase, &self.filter)
             && self.level.is_none_or(|selected| level == selected)
         {
             self.offset += 1;
         }
-        if self.entries.len() == LOG_CAPACITY {
-            self.entries.pop_front();
-        }
         self.serial += 1;
-        self.entries.push_back(LogLine {
+        let line = LogLine {
             label: label.into(),
             level: level.into(),
             text,
             lowercase,
+            masked: OnceCell::new(),
+            conceal,
             serial: self.serial,
-        });
+        };
+        let bytes = line.byte_len();
+        while self.entries.len() == LOG_CAPACITY || self.bytes + bytes > LOG_BYTE_CAPACITY {
+            let oldest = self
+                .entries
+                .pop_front()
+                .expect("log capacity exceeds one line");
+            self.bytes -= oldest.byte_len();
+        }
+        self.entries.push_back(line);
+        self.bytes += bytes;
     }
 
     fn key(&mut self, code: KeyCode) {
@@ -455,7 +579,8 @@ impl Logs {
             KeyCode::Char(ch)
                 if !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && self.query.len() + ch.len_utf8() <= SEARCH_BYTES =>
             {
                 self.query.push(ch);
             }
@@ -497,7 +622,7 @@ impl Logs {
     }
 
     fn matches(&self, entry: &LogLine) -> bool {
-        entry.lowercase.contains(&self.filter)
+        fuzzy_match(&entry.lowercase, &self.filter)
             && self.level.is_none_or(|level| entry.level == level)
     }
 
@@ -505,13 +630,37 @@ impl Logs {
         self.pause_at.is_none_or(|serial| entry.serial <= serial) && self.matches(entry)
     }
 
-    fn export(&self) -> String {
+    fn export(&self, privacy_mask: bool) -> String {
         use std::fmt::Write;
         let mut text = String::new();
-        for entry in self.entries.iter().filter(|entry| self.matches(entry)) {
-            let _ = writeln!(text, "{}  {}", entry.label, entry.text);
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| self.visible_match(entry))
+        {
+            let _ = writeln!(text, "{}  {}", entry.label, entry.display(privacy_mask));
         }
         text
+    }
+
+    fn clipboard(&self, privacy_mask: bool) -> (String, bool) {
+        let mut lines = Vec::new();
+        let mut bytes = 0;
+        for entry in self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| self.visible_match(entry))
+        {
+            let text = entry.display(privacy_mask);
+            let next = entry.label.len() + text.len() + 3;
+            if bytes + next > CLIPBOARD_BYTES {
+                return (lines.into_iter().rev().collect(), true);
+            }
+            lines.push(format!("{}  {text}\n", entry.label));
+            bytes += next;
+        }
+        (lines.into_iter().rev().collect(), false)
     }
 }
 
@@ -541,6 +690,8 @@ mod tests {
                 used: 0,
                 total: None,
                 expire: None,
+                updated_at: None,
+                needs_validation: false,
             });
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let enter = key(KeyCode::Enter);
@@ -699,6 +850,27 @@ mod tests {
     }
 
     #[test]
+    fn logs_evict_by_bytes_and_keep_multibyte_lines_valid() {
+        let mut logs = Logs::default();
+        let line = "测试 ĐıḞ".repeat(LOG_INPUT_BYTES);
+        for _ in 0..200 {
+            logs.push_level("info", &line);
+        }
+        assert!(!logs.entries.is_empty());
+        assert!(logs.entries.len() < 200);
+        assert!(logs.bytes <= LOG_BYTE_CAPACITY);
+        assert_eq!(
+            logs.bytes,
+            logs.entries.iter().map(LogLine::byte_len).sum::<usize>()
+        );
+        assert!(
+            logs.entries
+                .iter()
+                .all(|entry| { entry.text.len() <= LOG_LINE_BYTES && entry.text.ends_with('…') })
+        );
+    }
+
+    #[test]
     fn child_output_cannot_emit_terminal_control_characters() {
         assert_eq!(display_text("\x1b[2J\x1b]0;hidden\x07oops"), "oops");
     }
@@ -715,12 +887,89 @@ mod tests {
     }
 
     #[test]
+    fn log_copy_and_export_use_fuzzy_filter_pause_boundary_and_privacy() {
+        let mut logs = Logs::default();
+        logs.push(LogStream::Stdout, "connect via route example.test");
+        logs.push(LogStream::Stderr, "other status");
+        logs.query = "CVR".into();
+        logs.apply_query();
+        logs.key(KeyCode::Char(' '));
+        logs.push(LogStream::Stdout, "connect via redacted late.test");
+
+        assert_eq!(logs.visible(10).len(), 1);
+        assert!(logs.export(false).contains("example.test"));
+        assert!(!logs.export(false).contains("late.test"));
+        let (clipboard, truncated) = logs.clipboard(true);
+        assert!(!truncated);
+        assert_eq!(clipboard, "stdout  connect via route [hidden]\n");
+        assert_eq!(logs.export(true), clipboard);
+    }
+
+    #[test]
+    fn enabling_privacy_masks_old_multiline_logs() {
+        let mut app = App::new(PathBuf::new());
+        app.page = Page::Logs;
+        app.event(Event::Log(LogStream::Stdout, "dial fd00::1".into()));
+        app.event(Event::Log(LogStream::Stdout, "\"short_id\": [".into()));
+        app.event(Event::Log(LogStream::Stderr, "unrelated".into()));
+        app.event(Event::Log(LogStream::Stdout, "\"previous-id\"".into()));
+        app.event(Event::Log(LogStream::Stdout, "]".into()));
+        app.management_event(management::Event::Snapshot(crate::management::Snapshot {
+            privacy_mask: true,
+            ..Default::default()
+        }));
+
+        let Action::CopyLogs(text, _) =
+            app.key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT))
+        else {
+            panic!("expected the log clipboard action");
+        };
+        assert!(text.contains("unrelated"));
+        assert!(text.contains(privacy::HIDDEN));
+        assert!(!text.contains("fd00"));
+        assert!(!text.contains("previous-id"));
+    }
+
+    #[test]
+    fn diagnostics_and_privacy_shortcuts_are_isolated_during_input() {
+        let mut app = App::new(PathBuf::new());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(matches!(
+            app.key(key(KeyCode::F(2))),
+            Action::Manage(management::Command::Diagnose)
+        ));
+        assert!(app.management.modal.is_some());
+        app.key(key(KeyCode::Esc));
+        assert!(matches!(
+            app.key(key(KeyCode::F(8))),
+            Action::Manage(management::Command::TogglePrivacy)
+        ));
+        app.page = Page::Logs;
+        app.key(key(KeyCode::Char('/')));
+        assert!(matches!(app.key(key(KeyCode::F(2))), Action::Continue));
+        assert!(matches!(app.key(key(KeyCode::F(8))), Action::Continue));
+        let left_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.hits
+            .0
+            .push((Rect::new(0, 0, 1, 1), Hit::Page(Page::Dashboard)));
+        assert!(matches!(app.mouse(left_click), Action::Continue));
+        assert!(app.page == Page::Logs);
+        assert!(app.management.modal.is_none());
+    }
+
+    #[test]
     fn log_view_masks_sensitive_urls_but_keeps_diagnostics_readable() {
         let mut logs = Logs::default();
         logs.push(LogStream::Stderr, "failed at https://example.test/path?q=private while reading https://example.test/plain");
         let text = &logs.visible(20)[0].text;
         assert!(!text.contains("private"));
         assert!(text.starts_with("failed at "));
-        assert!(text.ends_with("https://example.test/plain"));
+        assert!(text.ends_with("https://example.test/…"));
+        assert!(!text.contains("/plain"));
     }
 }

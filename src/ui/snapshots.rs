@@ -41,6 +41,7 @@ fn seeded_app() -> App {
         attached: true,
     }));
     app.runtime_event(clash_api::Event::Reset { controller: true });
+    app.runtime_event(clash_api::Event::Health(clash_api::Health::Online));
     app.runtime_event(clash_api::Event::Mode(Mode::Rule));
     app.runtime_event(clash_api::Event::Memory(24 * MIB));
     let nodes = [
@@ -71,7 +72,7 @@ fn seeded_app() -> App {
     ]));
     app.runtime_event(clash_api::Event::Delays(vec![(
         nodes[3].name.clone(),
-        None,
+        clash_api::DelayResult::TimedOut,
     )]));
     app.toast = None;
 
@@ -95,11 +96,14 @@ fn seeded_app() -> App {
         connection.metadata.destination_port = "443".into();
         connection
     });
-    app.runtime_event(clash_api::Event::Connections(Connections {
-        download_total: 36 * MIB,
-        upload_total: 3 * MIB,
-        connections: connections.into(),
-    }));
+    app.runtime_event(clash_api::Event::Connections(
+        Connections {
+            download_total: 36 * MIB,
+            upload_total: 3 * MIB,
+            connections: connections.into(),
+        },
+        Instant::now(),
+    ));
     for sample in [30, 12, 4, 6, 72, 3, 42, 16, 64, 22, 60, 54, 27, 32, 28] {
         app.runtime_event(clash_api::Event::Traffic(Traffic {
             up: sample * 2048,
@@ -140,6 +144,8 @@ fn seeded_app() -> App {
                 used: 28 * GIB,
                 total: Some(100 * GIB),
                 expire: Some(1_893_456_000),
+                updated_at: Some(1_800_000_000),
+                needs_validation: false,
             },
             SubscriptionSummary {
                 name: "备用 Backup".into(),
@@ -148,6 +154,8 @@ fn seeded_app() -> App {
                 used: 0,
                 total: None,
                 expire: None,
+                updated_at: None,
+                needs_validation: false,
             },
         ],
         profiles: vec![
@@ -193,9 +201,10 @@ fn press(app: &mut App, code: KeyCode) {
         runtime_events,
         management_commands,
         management_events,
+        false,
     );
     let action = app.key(KeyEvent::new(code, modifiers));
-    assert!(apply(action, app, &core_commands, &services).is_none());
+    assert!(apply(action, app, &core_commands, &services, &mut None).is_none());
 }
 
 const IMPORT_NAME: &str = "测试 Lab";
@@ -211,6 +220,7 @@ fn submit_fixture_import(app: &mut App) {
         runtime_events,
         management_commands,
         management_events,
+        false,
     );
     app.page = Page::Profiles;
     press(app, KeyCode::Char('a'));
@@ -218,7 +228,7 @@ fn submit_fixture_import(app: &mut App) {
     press(app, KeyCode::Enter);
     app.management.paste("https://example.test/nodes");
     let action = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(apply(action, app, &commands, &services).is_none());
+    assert!(apply(action, app, &commands, &services, &mut None).is_none());
     assert!(matches!(requests.try_recv(),
         Ok(management::Command::ImportSubscription { name, url })
             if name == IMPORT_NAME && url == "https://example.test/nodes"
@@ -234,6 +244,8 @@ fn finish_fixture_import(app: &mut App) {
         used: 0,
         total: None,
         expire: None,
+        updated_at: Some(1_800_000_000),
+        needs_validation: false,
     });
     app.management_event(management::Event::Snapshot(snapshot));
     app.management_event(management::Event::SubscriptionImported {
@@ -271,6 +283,31 @@ fn import_completion_preserves_navigation_and_modal_focus() {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[test]
+fn filtered_disconnect_shows_count_and_invalidates_confirmation_when_controller_changes() {
+    for (width, height) in [(80, 24), (120, 36)] {
+        let mut app = seeded_app();
+        app.page = Page::Connections;
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "doc".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        let image = capture(&mut app, "filtered-disconnect", "D Filtered", width, height);
+        assert!(image.lines().last().unwrap().contains("/ Search"));
+        press(&mut app, KeyCode::Char('D'));
+        capture(
+            &mut app,
+            "filtered-confirmation",
+            "Disconnect 1 matching connection?",
+            width,
+            height,
+        );
+        app.runtime_event(clash_api::Event::Reset { controller: true });
+        assert!(app.confirm.is_none());
     }
 }
 
@@ -365,7 +402,7 @@ fn review_frames() {
         app.runtime_event(clash_api::Event::Busy(None));
         app.runtime_event(clash_api::Event::Delays(vec![(
             "纽约 New York".into(),
-            None,
+            clash_api::DelayResult::TimedOut,
         )]));
         let image = render(&mut app, "proxies-test-complete", "1 tested · 1 timed out");
         assert!(!image.contains("Testing latency…"));
@@ -379,13 +416,17 @@ fn review_frames() {
         let image = render(&mut app, "proxies-filter", "No matching nodes");
         let footer = image.lines().last().unwrap();
         assert!(footer.contains("Esc Clear filter") && footer.contains("? Help"));
-        for unavailable in ["Enter Select", "t/T Test", "s Sort"] {
+        assert!(footer.contains("T Group"));
+        for unavailable in ["Enter Select", "t Test", "s Sort"] {
             assert!(!footer.contains(unavailable), "{footer}");
         }
         assert_eq!(image.matches("Esc Clear filter").count(), 1);
         press(&mut app, KeyCode::Esc);
         let image = render(&mut app, "proxies-filter-cleared", "Enter Select");
-        assert!(image.lines().last().unwrap().contains("t/T Test"));
+        let footer = image.lines().last().unwrap();
+        assert!(
+            footer.contains("t Test") && footer.contains("T Group") && footer.contains("R Refresh")
+        );
 
         app.page = Page::Connections;
         press(&mut app, KeyCode::Char('/'));
@@ -402,7 +443,7 @@ fn review_frames() {
         let image = render(&mut app, "connections-paused-filter", "Space Resume");
         assert!(image.lines().last().unwrap().contains("Esc Clear filter"));
         press(&mut app, KeyCode::Esc);
-        let image = render(&mut app, "connections-filter-cleared", "x/X Disconnect");
+        let image = render(&mut app, "connections-filter-cleared", "x Disconnect");
         assert!(image.lines().last().unwrap().contains("Space Resume"));
 
         app.page = Page::Profiles;
@@ -470,7 +511,10 @@ fn review_frames() {
             }
             group.current = LONG_LABEL.into();
         }
-        app.runtime_event(clash_api::Event::Delays(vec![(long_timeout, None)]));
+        app.runtime_event(clash_api::Event::Delays(vec![(
+            long_timeout,
+            clash_api::DelayResult::TimedOut,
+        )]));
         app.toast = None;
         app.management.snapshot.active_profile = Some(LONG_LABEL.into());
         app.management.snapshot.subscriptions[0].name = LONG_LABEL.into();
@@ -523,6 +567,8 @@ fn review_frames() {
                 used: 0,
                 total: Some(ordinal * GIB),
                 expire: Some(1_893_456_000),
+                updated_at: None,
+                needs_validation: false,
             })
             .collect();
         let image = render(&mut app, "many-quotas", "Subscription quotas");
@@ -554,7 +600,8 @@ fn review_frames() {
         empty.page = Page::Proxies;
         let image = render(&mut empty, "empty-proxies", "1 Dashboard · s Start");
         assert_eq!(image.matches("1 Dashboard · s Start").count(), 1);
-        assert!(!image.lines().last().unwrap().contains("t/T Test"));
+        assert!(!image.lines().last().unwrap().contains("t Test"));
+        assert!(!image.lines().last().unwrap().contains("T Group"));
         press(&mut empty, KeyCode::Right);
         let image = render(&mut empty, "empty-proxies-node-focus", "← Groups");
         assert!(!image.lines().last().unwrap().contains("Enter Select"));
@@ -577,7 +624,10 @@ fn review_frames() {
             "connections-loading",
             "Waiting for connections…",
         );
-        empty.runtime_event(clash_api::Event::Connections(Connections::default()));
+        empty.runtime_event(clash_api::Event::Connections(
+            Connections::default(),
+            Instant::now(),
+        ));
         render(&mut empty, "connections-idle", "No active connections");
         empty.page = Page::Proxies;
         render(&mut empty, "proxies-loading", "Waiting for strategy");

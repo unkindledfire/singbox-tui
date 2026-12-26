@@ -41,6 +41,9 @@ pub fn check_tun() -> Result<()> {
     tun_permission()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use self::unix::{tun_access, tun_capabilities};
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -64,26 +67,62 @@ mod unix {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) struct TunCapabilities {
+        pub effective: bool,
+        pub ambient: bool,
+        pub bounding: bool,
+        pub root_exec: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_capabilities(pid: Option<u32>) -> Result<TunCapabilities> {
+        use anyhow::Context;
+        let path = pid.map_or_else(
+            || "/proc/self/status".into(),
+            |pid| format!("/proc/{pid}/status"),
+        );
+        let status = std::fs::read_to_string(path).context("reading Linux process capabilities")?;
+        // Linux exec keeps an ambient capability for ordinary binaries. Effective-only
+        // file capabilities on boxtui do not transfer to the child.
+        let bounding = has_net_admin(&status, "CapBnd:");
+        let root_exec = pid.is_none() && unsafe { libc::geteuid() } == 0 && {
+            const SECBIT_NOROOT: libc::c_int = 1;
+            let securebits = unsafe { libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0) };
+            securebits >= 0 && securebits & SECBIT_NOROOT == 0 && bounding
+        };
+        Ok(TunCapabilities {
+            effective: has_net_admin(&status, "CapEff:"),
+            ambient: has_net_admin(&status, "CapAmb:"),
+            bounding,
+            root_exec,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn tun_permission() -> Result<()> {
+        let capabilities = tun_capabilities(None)?;
+        ensure!(
+            capabilities.effective,
+            "TUN requires effective CAP_NET_ADMIN"
+        );
+        ensure!(
+            capabilities.root_exec || capabilities.ambient,
+            "TUN requires CAP_NET_ADMIN inherited by sing-box. Run with root privileges or ambient CAP_NET_ADMIN."
+        );
+        tun_access()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_access() -> Result<()> {
         use anyhow::Context;
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
-        let status = std::fs::read_to_string("/proc/self/status")
-            .context("reading effective Linux capabilities")?;
-        // Linux exec keeps an ambient capability for ordinary binaries. Effective-only
-        // file capabilities on boxtui do not transfer to the child.
         ensure!(
-            has_net_admin(&status, "CapEff:"),
-            "TUN requires effective CAP_NET_ADMIN"
-        );
-        let root_exec = unsafe { libc::geteuid() } == 0 && {
-            const SECBIT_NOROOT: libc::c_int = 1;
-            let securebits = unsafe { libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0) };
-            securebits >= 0 && securebits & SECBIT_NOROOT == 0 && has_net_admin(&status, "CapBnd:")
-        };
-        ensure!(
-            root_exec || has_net_admin(&status, "CapAmb:"),
-            "TUN requires CAP_NET_ADMIN inherited by sing-box. Run with root privileges or ambient CAP_NET_ADMIN."
+            std::fs::metadata("/dev/net/tun")
+                .context("reading /dev/net/tun")?
+                .file_type()
+                .is_char_device(),
+            "/dev/net/tun must be a character device"
         );
         let tun = std::fs::OpenOptions::new()
             .read(true)

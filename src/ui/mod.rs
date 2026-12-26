@@ -32,6 +32,7 @@ pub struct Services {
     management_commands: mpsc::Sender<management::Command>,
     management_events: mpsc::Receiver<management::Event>,
     app: Option<App>,
+    privacy_mask: bool,
 }
 
 impl Services {
@@ -40,6 +41,7 @@ impl Services {
         runtime_events: mpsc::Receiver<clash_api::Event>,
         management_commands: mpsc::Sender<management::Command>,
         management_events: mpsc::Receiver<management::Event>,
+        privacy_mask: bool,
     ) -> Self {
         Self {
             runtime_commands,
@@ -47,6 +49,7 @@ impl Services {
             management_commands,
             management_events,
             app: None,
+            privacy_mask,
         }
     }
 }
@@ -69,12 +72,17 @@ pub async fn run(
     let frames = output.frames.clone();
     let (input_tx, mut input) = mpsc::channel(64);
     let _input = InputTask(tokio::spawn(terminal_events(input_tx)));
-    let mut app = services.app.take().unwrap_or_else(|| App::new(config_path));
+    let mut app = services.app.take().unwrap_or_else(|| {
+        let mut app = App::new(config_path);
+        app.set_privacy(services.privacy_mask);
+        app
+    });
     app.expire_notice();
     let mut redraw = true;
     let mut resize = None;
     let mut runtime_open = true;
     let mut management_open = true;
+    let mut clipboard: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -88,31 +96,34 @@ pub async fn run(
                     terminal = render_terminal(&bytes, area)?;
                 }
                 terminal.draw(|frame| view::draw(frame, &mut app))?;
+                if let Some(selection) = clipboard.take() {
+                    output::clipboard_sequence(bytes.clone(), &selection)?;
+                }
                 permit.send(bytes.take());
                 redraw = false;
             }
             event = input.recv() => match event {
                 Some(DriverEvent::Input(CrosstermEvent::Key(key))) => {
                     let action = app.key(key);
-                    if let Some(mode) = apply(action, &mut app, commands, services) {
+                    if let Some(mode) = apply(action, &mut app, commands, services, &mut clipboard) {
                         return Ok(Outcome::Exit(mode));
                     }
                     redraw = true;
                 }
                 Some(DriverEvent::Input(CrosstermEvent::Mouse(mouse))) => {
                     let action = app.mouse(mouse);
-                    if let Some(mode) = apply(action, &mut app, commands, services) {
+                    if let Some(mode) = apply(action, &mut app, commands, services, &mut clipboard) {
                         return Ok(Outcome::Exit(mode));
                     }
                     redraw = true;
                 }
                 Some(DriverEvent::Input(CrosstermEvent::Paste(pasted))) => {
-                    app.management.paste(&pasted);
+                    app.paste(&pasted);
                     redraw = true;
                 }
                 Some(DriverEvent::Tick) => {
-                    app.expire_notice();
-                    redraw = true;
+                    redraw |= app.expire_notice() || matches!(app.state, crate::core::KernelState::Running { .. })
+                        && app.page == app::Page::Dashboard;
                 }
                 Some(DriverEvent::Input(CrosstermEvent::Resize(width, height))) => {
                     resize = Some(Rect::new(0, 0, width, height));
@@ -123,11 +134,17 @@ pub async fn run(
                 None => anyhow::bail!("terminal input ended"),
             },
             event = events.recv() => match event {
-                Some(event) => app.event(event),
+                Some(event) => {
+                    redraw |= !matches!(&event, Event::Log(_, _)) || app.page == app::Page::Logs;
+                    app.event(event);
+                },
                 None => anyhow::bail!("kernel controller disconnected"),
             },
             event = services.runtime_events.recv(), if runtime_open => match event {
-                Some(event) => app.runtime_event(event),
+                Some(event) => {
+                    redraw |= !matches!(&event, clash_api::Event::Log(_)) || app.page == app::Page::Logs;
+                    app.runtime_event(event);
+                },
                 None => runtime_open = false,
             },
             event = services.management_events.recv(), if management_open => match event {
@@ -135,7 +152,14 @@ pub async fn run(
                     services.app = Some(app);
                     return Ok(Outcome::Edit(path));
                 },
-                Some(event) => app.management_event(event),
+                Some(event) => {
+                    // A queued copy must use the privacy mode it was produced for.
+                    if matches!(&event, management::Event::Snapshot(snapshot) if snapshot.privacy_mask != app.privacy_mask) {
+                        clipboard = None;
+                    }
+                    app.management_event(event);
+                    redraw = true;
+                },
                 None => management_open = false,
             },
         }
@@ -147,6 +171,7 @@ fn apply(
     app: &mut App,
     commands: &mpsc::Sender<Command>,
     services: &Services,
+    clipboard: &mut Option<String>,
 ) -> Option<ExitMode> {
     match action {
         Action::Quit(mode) => return Some(mode),
@@ -162,22 +187,37 @@ fn apply(
             );
         }
         Action::Confirm(message, command) => {
-            app.confirm = Some((message, Action::Runtime(command)))
+            app.confirm = Some((message.into(), Action::Runtime(command)))
+        }
+        Action::ConfirmOwned(message, command) => {
+            app.confirm = Some((message.into(), Action::Runtime(command)))
+        }
+        Action::CopyLogs(text, truncated) => {
+            *clipboard = Some(text);
+            let message = if truncated {
+                "Copy requested for latest matching logs (clipboard limit)"
+            } else {
+                "Log copy requested"
+            };
+            app.notify(NoticeLevel::Info, message.into());
         }
         Action::Manage(command) => {
+            let diagnose = matches!(&command, management::Command::Diagnose);
             let import = match &command {
                 management::Command::ImportSubscription { name, .. } => Some(name.clone()),
                 _ => None,
             };
-            if send(
+            let sent = send(
                 &services.management_commands,
                 command,
                 "Management controller",
                 app,
-            ) && let Some(name) = import
-            {
+            );
+            if sent && let Some(name) = import {
                 app.notify(NoticeLevel::Info, format!("Importing subscription {name}…"));
                 app.pending_import_focus = Some(name);
+            } else if !sent && diagnose {
+                app.management.modal = None;
             }
         }
         Action::Continue => (),
@@ -223,7 +263,7 @@ enum DriverEvent {
 
 async fn terminal_events(sender: mpsc::Sender<DriverEvent>) {
     let mut input = EventStream::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {

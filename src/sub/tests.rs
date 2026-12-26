@@ -355,12 +355,21 @@ async fn refresh_passes_custom_agent_through_explicit_proxy_and_keeps_cache_on_f
             ..Subscription::default()
         },
     )?;
-    store.refresh(0).await?;
+    store
+        .refresh(0, Some("http://unused.test:1"), async {
+            panic!("explicit proxy must bypass the fallback chain")
+        })
+        .await?;
     let source = &store.subscriptions[0];
     assert_eq!(source.nodes[0]["tag"], "downloaded");
     assert_eq!(source.usage.and_then(|usage| usage.total), Some(9));
     assert!(source.updated_at.is_some());
-    let error = store.refresh(0).await.unwrap_err();
+    let error = store
+        .refresh(0, Some("http://unused.test:1"), async {
+            panic!("explicit proxy must bypass the fallback chain")
+        })
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("500"));
     assert!(!format!("{error:#}").contains("fixture-pass=hidden"));
     assert_eq!(store.subscriptions[0].nodes[0]["tag"], "downloaded");
@@ -368,13 +377,166 @@ async fn refresh_passes_custom_agent_through_explicit_proxy_and_keeps_cache_on_f
     Ok(())
 }
 
+#[tokio::test]
+async fn fallback_walks_bootstrap_managed_mixed_and_direct_in_order() -> Result<()> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let bootstrap = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = TcpListener::bind("127.0.0.1:0").await?;
+    let direct = TcpListener::bind("127.0.0.1:0").await?;
+    let bootstrap_proxy = format!("http://{}", bootstrap.local_addr()?);
+    let mixed_address = mixed.local_addr()?;
+    let url = format!("http://{}/subscription", direct.local_addr()?);
+    let response_nodes = r#"[{"type":"direct","tag":"downloaded-direct"}]"#;
+    let fixture = tokio::spawn(async move {
+        for (server, expects_proxy, status, body) in [
+            (bootstrap, true, "200 OK", "{}"),
+            (mixed, true, "502 Bad Gateway", ""),
+            (direct, false, "200 OK", response_nodes),
+        ] {
+            let (mut socket, _) = server.accept().await?;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let read = socket.read(&mut chunk).await?;
+                anyhow::ensure!(read > 0, "incomplete fixture request");
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let expected: &[u8] = if expects_proxy {
+                b"GET http://"
+            } else {
+                b"GET /subscription "
+            };
+            assert!(head.starts_with(expected));
+            socket.write_all(format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let mut store = Store::default();
+    store.upsert(
+        None,
+        Subscription {
+            name: "fallback".into(),
+            url,
+            ..Default::default()
+        },
+    )?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        store.refresh(
+            0,
+            Some(&bootstrap_proxy),
+            std::future::ready(Some(mixed_address)),
+        ),
+    )
+    .await??;
+    assert_eq!(store.subscriptions[0].nodes[0]["tag"], "downloaded-direct");
+    fixture.await??;
+    Ok(())
+}
+
+#[test]
+fn subscriptions_awaiting_validation_are_readable_but_excluded_from_profiles() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("subscriptions.json");
+    let mut old: Store = serde_json::from_value(json!({
+        "subscriptions": [{
+            "name": "old",
+            "url": "https://old.test/list",
+            "nodes": [{"type":"direct","tag":"old"}]
+        }]
+    }))?;
+    assert!(!old.subscriptions[0].needs_validation);
+    old.upsert(
+        None,
+        Subscription {
+            name: "pending".into(),
+            url: "https://pending.test/list".into(),
+            needs_validation: true,
+            nodes: vec![json!({"type":"direct","tag":"pending"})],
+            ..Default::default()
+        },
+    )?;
+    old.save(&path)?;
+    let mut loaded = Store::load(&path)?;
+    assert!(loaded.subscriptions[1].needs_validation);
+    assert_eq!(
+        loaded
+            .active_outbounds(&[])?
+            .iter()
+            .map(|node| &node["tag"])
+            .collect::<Vec<_>>(),
+        vec!["old"]
+    );
+    let dns = json!({"servers":[{"type":"local","tag":"custom-dns"}], "final":"custom-dns"});
+    let probe = loaded.probe_config(1, directory.path(), dns.clone(), Some(json!("custom-dns")))?;
+    let probe: serde_json::Value = serde_json::from_slice(&probe.bytes)?;
+    assert_eq!(probe["outbounds"][0]["tag"], "pending");
+    assert_eq!(probe["dns"], dns);
+    assert_eq!(probe["route"]["default_domain_resolver"], "custom-dns");
+    loaded.subscriptions[1].needs_validation = false;
+    assert_eq!(
+        loaded.active_outbounds(&["pending".into()])?[0]["tag"],
+        "pending"
+    );
+    Ok(())
+}
+
+#[test]
+fn probe_checks_unfiltered_nodes_and_references() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::default();
+    store.upsert(
+        None,
+        Subscription {
+            name: "candidate".into(),
+            url: "https://candidate.test/list".into(),
+            exclude: Some("bad".into()),
+            nodes: vec![
+                json!({"type":"direct","tag":"valid"}),
+                json!({"type":"direct","tag":"bad","detour":"missing"}),
+            ],
+            ..Default::default()
+        },
+    )?;
+    let error = store
+        .probe_config(0, directory.path(), json!({}), None)
+        .err()
+        .expect("probe checks excluded nodes");
+    assert!(error.to_string().contains("missing tag"));
+    assert_eq!(store.active_outbounds(&[])?.len(), 1);
+    Ok(())
+}
+
 #[test]
 #[ignore = "set BOXTUI_TEST_SING_BOX to an official sing-box executable and run with --ignored"]
 fn converted_protocols_pass_actual_kernel_check() -> Result<()> {
     let binary = std::env::var_os("BOXTUI_TEST_SING_BOX").context("set BOXTUI_TEST_SING_BOX")?;
-    let nodes = format::parse(&fixtures().join("\n"))?;
+    let mut nodes = format::parse(&fixtures().join("\n"))?;
+    nodes[0]["server"] = json!("node.fixture.test");
+    nodes[0]["domain_resolver"] = json!("custom-dns");
+    let store = Store {
+        subscriptions: vec![Subscription {
+            nodes,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
     let mut config = NamedTempFile::new()?;
-    serde_json::to_writer(&mut config, &json!({"outbounds": nodes}))?;
+    let probe = store.probe_config(
+        0,
+        config.path().parent().context("fixture path parent")?,
+        json!({"servers":[{"type":"local","tag":"custom-dns"}],"final":"custom-dns"}),
+        Some(json!("custom-dns")),
+    )?;
+    config.write_all(&probe.bytes)?;
     config.flush()?;
     let result = Command::new(binary)
         .arg("check")

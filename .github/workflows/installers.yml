@@ -2,9 +2,9 @@ name: Installers
 
 on:
   push:
-    paths: [README.md, bootstrap.sh, install.sh, tests/installer-mirror.sh, .github/workflows/installers.yml]
+    paths: [README.md, bootstrap.sh, install.sh, 'packaging/systemd/**', tests/installer-mirror.sh, tests/service-installer.sh, .github/workflows/installers.yml]
   pull_request:
-    paths: [README.md, bootstrap.sh, install.sh, tests/installer-mirror.sh, .github/workflows/installers.yml]
+    paths: [README.md, bootstrap.sh, install.sh, 'packaging/systemd/**', tests/installer-mirror.sh, tests/service-installer.sh, .github/workflows/installers.yml]
   workflow_dispatch:
 
 permissions:
@@ -25,11 +25,17 @@ jobs:
           persist-credentials: false
       - name: Test mirror and checksum behavior
         run: sh tests/installer-mirror.sh
+      - name: Check optional systemd installation
+        if: runner.arch == 'X64'
+        run: |
+          shellcheck packaging/systemd/install-service.sh tests/service-installer.sh
+          sh tests/service-installer.sh
       - name: Test the sourced installer
         shell: bash
         run: |
           bash -n bootstrap.sh
-          export HOME="$RUNNER_TEMP/bootstrap-home" SHELL="$(command -v bash)"
+          SHELL=$(command -v bash)
+          export HOME="$RUNNER_TEMP/bootstrap-home" SHELL
           mkdir -p "$HOME"
           . ./bootstrap.sh
           test "$(command -v boxtui)" = "$HOME/.local/bin/boxtui"
@@ -39,7 +45,8 @@ jobs:
         run: |
           sh -n install.sh
           export HOME="$RUNNER_TEMP/test-home"
-          export SHELL="$(command -v bash)"
+          SHELL=$(command -v bash)
+          export SHELL
           mkdir -p "$HOME"
           printf 'export BOXTUI_TEST_PROFILE=preserved\n' > "$HOME/.bash_profile"
           destination="$RUNNER_TEMP/boxtui test"
