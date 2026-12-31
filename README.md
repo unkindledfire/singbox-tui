@@ -51,6 +51,63 @@ cargo build --release --locked
 
 内核可通过 PATH 或 `--sing-box PATH` 指定。按 `:` 选择 **Check / update kernel**，然后选择检查最新稳定版或下载更新。boxtui 会校验产物和配置，启动新版并尝试恢复启动失败前的内核。设置页的 Download mirror 或 `[preferences]` 下的 `github_mirror = true` 可为内核下载启用加速。
 
+## 卸载
+
+**先停止托管内核。** 如果之前已退出界面并保留后台进程，用同一用户和数据目录重新打开 boxtui。若启动时指定过 `--data-dir`，请沿用原路径。
+
+- v1.0.7 运行时按 `q`，再按 `s` 停止并退出。
+- v1.0.5 和 v1.0.6 用大写 `Q` 停止并退出，小写 `q` 会保留后台进程。
+- 若内核已停止，按 `q` 即可。
+
+在 Bash 或 Zsh 中用 `type -a boxtui` 查看所有副本，按安装方式选择下面的一种。**以下步骤保留个人设置和订阅。**
+
+### 一键安装或 install.sh
+
+默认安装在当前用户的 `~/.local/bin`，无需 `sudo`。如果用过 `--install-dir`，将第一行改为该目录下的 `boxtui` 路径。第二行会移除安装器写入的 PATH 脚本，若其他工具也依赖它，请跳过第二行。
+
+```bash
+rm -f -- "$HOME/.local/bin/boxtui"
+rm -f -- "$HOME/.config/boxtui/path.sh"
+hash -r
+```
+
+移除脚本后，下面两行会自动跳过。若想清理启动文件，可检查 `~/.profile`、`~/.bash_profile`、`~/.bash_login`、`~/.bashrc` 和 `${ZDOTDIR:-$HOME}/.zshrc`，只删除匹配的这两行。
+
+```sh
+# boxtui PATH
+[ ! -r "$HOME/.config/boxtui/path.sh" ] || . "$HOME/.config/boxtui/path.sh"
+```
+
+### Debian 包、手动安装或源码运行
+
+- 通过 `.deb` 安装时，运行 `sudo apt remove boxtui`。即使用 `sudo apt purge boxtui`，个人目录下的数据也会保留。
+- 手动解压或复制时，只删除自己放置的可执行文件或专用解压目录。
+- 仅用 `cargo run --locked` 或 `./target/release/boxtui` 运行时，无需系统卸载。若使用过 `cargo install --path .`，运行 `cargo uninstall boxtui`。
+
+重新打开终端并运行 `type -a boxtui`。若仍显示路径，检查是否还装有其他副本。
+
+### 可选清理
+
+**个人数据。** 仅在确定不再需要时，备份并手动删除以下目录。数据可能含订阅地址、API 密钥和运行配置。
+
+| 内容 | Linux / WSL2 默认位置 |
+| --- | --- |
+| 设置文件 `settings.toml` | `${XDG_CONFIG_HOME:-$HOME/.config}/boxtui` |
+| 订阅、配置、模板、日志、运行快照和下载的内核 | `${XDG_DATA_HOME:-$HOME/.local/share}/boxtui` |
+
+使用 `--data-dir` 时，两类数据都在指定目录中。若指定的是 `.` 或其他共用目录，请逐项核对，避免删除整个目录。单独安装的 sing-box 和外部配置文件无需删除。
+
+**独立 systemd 服务。** 仅在手动运行过 `packaging/systemd/install-service.sh` 且希望一并移除服务时执行。停止服务会中断经它转发的连接。
+
+```bash
+sudo systemctl disable --now boxtui-core.service
+sudo rm -f -- /etc/systemd/system/boxtui-core.service
+sudo systemctl daemon-reload
+sudo rm -f -- /usr/local/libexec/boxtui-core/sing-box
+```
+
+这些命令保留 `/etc/boxtui-core`、`/var/lib/boxtui-core` 以及服务用户和组。确认没有其他用途后再单独清理。
+
 ## 功能速览
 
 | 页面 | 能做什么 |
