@@ -4,7 +4,7 @@ boxtui 是面向 Linux 和 WSL2 的 sing-box 终端管理工具。用键盘导�
 
 ## 界面预览
 
-仪表盘展示内核状态、实时流量和订阅余量。截图使用演示数据。
+以下截图使用 v1.0.5 的演示数据。v1.0.7 的布局和快捷键已有调整，操作请参考[快捷键](#快捷键)。
 
 ![boxtui 仪表盘，显示已接管的内核、流量图和订阅余量](assets/dashboard.png)
 
@@ -49,7 +49,7 @@ cargo build --release --locked
 ./target/release/boxtui --data-dir ./boxtui-data
 ```
 
-内核可通过 PATH 或 `--sing-box PATH` 指定。在仪表盘按 `u` 检查 sing-box 最新稳定版，按 `U` 下载或更新。boxtui 会校验产物和配置，启动新版并尝试恢复启动失败前的内核。设置页 `M` 或 `[preferences]` 下的 `github_mirror = true` 可为内核下载启用加速。
+内核可通过 PATH 或 `--sing-box PATH` 指定。按 `:` 选择 **Check / update kernel**，然后选择检查最新稳定版或下载更新。boxtui 会校验产物和配置，启动新版并尝试恢复启动失败前的内核。设置页的 Download mirror 或 `[preferences]` 下的 `github_mirror = true` 可为内核下载启用加速。
 
 ## 功能速览
 
@@ -73,33 +73,31 @@ cargo build --release --locked
 - `subscriptions.json` 保存订阅和节点缓存。支持包含/排除正则、前缀、刷新间隔及单订阅的 `proxy`。设置了单订阅代理时仅使用该代理。其余请求依次尝试 `bootstrap_proxy`、经确认属于当前托管内核的本地 Mixed 端口和直连。候选节点经校验后才替换旧缓存。初次导入时若缺少内核，缓存会标记待验证，验证前不会参与配置编译。
 - `runtime/` 保存当前运行配置、上一份可用配置及进程状态。配置应用执行 `sing-box check`，弃用提示与致命错误分别处理。候选启动或重载失败时，boxtui 会尝试恢复此前配置。运行时页面需要启用 `experimental.clash_api`，断线时显示重连状态。
 
-先在仪表盘确认内核可用，缺少内核时按 `U` 下载。然后按 `3`、`a`，依次输入订阅名称和 HTTP(S) 地址。第二步按 `Esc` 可返回修改名称。导入成功会显示节点数。按 `A` 创建托管配置，按 `→` 进入配置栏，再按 `Enter` 应用。返回仪表盘按 `s` 启动，在节点页用 `t` 或 `T` 测速。
+首次使用可在仪表盘的 **Quick Start** 中用方向键选中步骤，按 `Enter` 执行。缺少内核时，从 `:` 的内核维护菜单下载。添加订阅时依次输入名称和 HTTP(S) 地址，第二步可按 `Esc` 返回修改名称。导入成功后，在 Profiles 右栏用 `a` 创建托管配置，选中配置按 `Enter` 应用，再按 `s` 启动。
 
-Linux／WSL2 支持 pidfd 时，`q` 关闭界面并保留后台 sing-box，退出提示包含 PID 和监听端口。用同一用户和数据目录重开 `boxtui` 会接管原进程，`Q` 停止并退出。`runtime/core_state.json` 和运行快照可能含有凭据，保持其私有权限。后台标准输出和错误输出仍写入运行目录。
+内核已停止时按 `q` 直接退出。运行时按 `q` 打开确认框，`s` 停止并退出，`Esc` 取消。支持 pidfd 的 Linux／WSL2 环境可按 `Enter` 保留后台 sing-box，退出提示包含 PID 和监听端口。用同一用户和数据目录重开 `boxtui` 会接管原进程。其他平台不支持保留后台内核。`runtime/core_state.json` 和运行快照可能含有凭据，保持其私有权限。后台标准输出和错误输出仍写入运行目录。
 
 已用 sing-box 1.12、1.13 和 1.14 验证托管流程。这些版本的 TUN stack 可选 `system`、`gvisor` 或 `mixed`，以实际内核支持为准。1.15 起，托管配置使用内核默认 TUN stack。原生配置的版本差异可通过 `doctor` 查看，例如旧 TUN 地址、旧 DNS 写法和 `store_rdrc`。具体语法以当前内核 `sing-box check` 结果为准。[sing-box 迁移指南](https://sing-box.sagernet.org/en/docs/migration/)
 
 ## 快捷键
 
-`?` 显示当前页面的操作。输入期间，`Esc` 取消或清除筛选。
+底栏左侧最多显示三个当前操作，右侧固定为 `: Actions · ? Help`。弹窗和输入期间右侧提示变暗。`?` 打开当前页帮助，`:` 打开 Actions，使用 `↑` / `↓` 选择、`Enter` 执行、`Esc` 关闭。每页都可以从这里维护内核、运行 Doctor、切换隐私打码、校验配置和查看 Shell 代理命令（Windows 为系统代理）。菜单还会按当前页面和焦点提供其他操作。
 
 | 页面 | 操作 |
 | --- | --- |
-| 全局 | `1`–`6` 切页，`0` 设置，`Tab` / `h` / `l` 切换标签，`F2` 诊断，`F8` 隐私，`q` 后台退出，`Q` / `Ctrl+C` 停止并退出 |
-| 仪表盘 | `s` 启动，`x` 停止，`r` 重启，`v` 校验，`m` 切换模式，`u` / `U` 检查或下载更新 |
-| 仪表盘 | `L` 局域网监听，`T` TUN，`P` 显示可复制到 shell 的代理环境变量命令 |
-| 节点 | `←` / `→` 切换焦点，`Enter` 进入节点栏或选节点，`/` 筛选，`s` 排序，`t` 测所选，`T` 测整组，`R` 刷新 |
-| 配置与订阅 | `a` 添加订阅，`A` 新建配置，`e` 编辑，`x` 删除，`i` 导入节点，`p` 预览，`B` 回滚 |
-| 配置与订阅 | 订阅栏 `r` 刷新、`Space` 启停。配置栏 `Enter` 应用、`o` 编辑原生 JSON。表单用 `Ctrl+S` 保存。 |
-| 规则与模板 | `a` 路由，`d` DNS，`n` 入站，`R` 刷新运行时规则 |
-| 连接 | `/` 筛选，`s` 排序，`Space` 暂停，`x` 断开所选，`D` 确认断开筛选命中项，`X` 断开全部 |
-| 日志 | `d` / `i` / `w` / `e` 过滤级别，`/` 筛选，`Space` 暂停，`E` 导出，`C` 复制 |
-| 设置 | `n` 编辑网络覆盖，`e` 编辑设置，`M` 切换下载镜像，`u` / `U` 检查或下载更新 |
-| 诊断 | `r` 重查，`E` 导出，方向键滚动，`Esc` 返回 |
+| 全局 | `1`–`6` 切页，`7` 或 `0` 打开设置，`h` / `l` 前后切页，`s` 在停止时启动，`q` 退出 |
+| 仪表盘 | `x` 停止，`r` 重启，`m` 切换模式，Actions 中可切换 LAN 和 TUN |
+| 节点 | `Tab` 或 `←` / `→` 切栏，`Enter` 进入节点栏或选择节点，`/` 筛选，`t` 测速。整组测速、排序和刷新在 Actions 中 |
+| 配置与订阅 | `Tab` 或 `←` / `→` 切栏。左栏 `a` 添加订阅或导入节点，`Space` 启停订阅。右栏 `a` 新建配置，`Enter` 应用。两栏都可用 `e` 编辑。表单用 `Ctrl+S` 保存 |
+| 规则与模板 | `←` / `→` 切换路由、DNS 和入站，`Enter` 编辑本地模板。停机时仍可查看 DNS 和入站模板 |
+| 连接 | `/` 筛选，`Space` 暂停或恢复，`x` 断开所选。排序与批量断开在 Actions 中 |
+| 日志 | `f` 循环选择全部、Debug、Info、Warn、Error，`/` 筛选，`Space` 暂停或恢复。从 Actions 复制或导出 |
+| 设置 | `↑` / `↓` 选中设置，`Space` 切换开关，`Enter` 编辑或执行。在 Kernel & Updates 中按 `Enter` 检查版本，发现新版后可按 `Enter` 确认更新。右侧滚动条在列表超出窗口时显示 |
+| 诊断 | `r` 重查，`e` 导出，方向键滚动，`Esc` 返回 |
 
-`D` 需要非空筛选和匹配项，确认框会显示目标数量。`X` 的范围始终是全部连接。日志导出和复制按当前筛选、级别和暂停边界取数据。导出文件位于 `logs/`，复制使用 OSC 52，取最近最多 48 KiB 的匹配日志，需终端允许写入剪贴板。
+批量断开筛选结果需要非空筛选和匹配项，确认框会显示目标数量。关闭全部连接会忽略筛选。日志导出和复制按当前筛选、级别和暂停边界取数据。导出文件位于 `logs/`，复制使用 OSC 52，取最近最多 48 KiB 的匹配日志，需终端允许写入剪贴板。
 
-`F8` 或 `[preferences]` 下的 `privacy_mask` 可启用脱敏。界面、日志复制与诊断导出会遮蔽 IP、域名、UUID、Reality 参数、订阅地址和 API 密钥等信息。原配置、订阅缓存和后台落盘日志仍可能含有敏感数据，分享前请检查。
+Actions 中的 Toggle Privacy Mask 或 `[preferences]` 下的 `privacy_mask` 可启用脱敏。界面、日志复制与诊断导出会遮蔽 IP、域名、UUID、Reality 参数、订阅地址和 API 密钥等信息。原配置、订阅缓存和后台落盘日志仍可能含有敏感数据，分享前请检查。
 
 ## 环境诊断与排查
 
@@ -108,7 +106,7 @@ boxtui doctor
 boxtui --data-dir ./boxtui-data --config ./config.json doctor
 ```
 
-CLI 和 `F2` 共用只读检查。结果包括内核身份与版本、TUN 设备和能力、IPv6、网段重叠、Mixed/API 监听及防火墙线索。环境限制或权限不足时会报告无法判断。诊断建议需要用户自行执行。
+CLI 和 Actions 中的 Run Doctor 共用只读检查。结果包括内核身份与版本、TUN 设备和能力、IPv6、网段重叠、Mixed/API 监听及防火墙线索。环境限制或权限不足时会报告无法判断。诊断建议需要用户自行执行。
 
 | 现象 | 排查 |
 | --- | --- |
@@ -133,4 +131,4 @@ sudo systemctl enable --now boxtui-core.service
 sudo systemctl status boxtui-core.service
 ```
 
-Debian 包内的安装脚本位于 `/usr/share/doc/boxtui/systemd/install-service.sh`。安装器拒绝覆盖内容不同的现有系统文件。服务以专用 `boxtui-core` 用户和组运行，配置存放在 `/etc/boxtui-core`。可用 `--operator "$USER"` 授予指定用户读取服务配置和运行目录的组权限。服务由 `systemctl` 启停，TUI 的 `q` 和 `Q` 只作用于自己的托管进程。服务只保留网络所需的 `CAP_NET_ADMIN`、`CAP_NET_BIND_SERVICE` 和 `CAP_NET_RAW`。使用独立数据目录，并为并行实例分配不同监听端口。停止服务可运行 `sudo systemctl stop boxtui-core.service`。
+Debian 包内的安装脚本位于 `/usr/share/doc/boxtui/systemd/install-service.sh`。安装器拒绝覆盖内容不同的现有系统文件。服务以专用 `boxtui-core` 用户和组运行，配置存放在 `/etc/boxtui-core`。可用 `--operator "$USER"` 授予指定用户读取服务配置和运行目录的组权限。服务由 `systemctl` 启停，TUI 的退出操作 只作用于自己的托管进程。服务只保留网络所需的 `CAP_NET_ADMIN`、`CAP_NET_BIND_SERVICE` 和 `CAP_NET_RAW`。使用独立数据目录，并为并行实例分配不同监听端口。停止服务可运行 `sudo systemctl stop boxtui-core.service`。

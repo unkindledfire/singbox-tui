@@ -50,6 +50,7 @@ pub enum Command {
     EditorFailed(String),
     ToggleLan,
     ToggleTun,
+    ToggleTunOption(TunOption),
     SetNetwork(String),
     Diagnose,
     ExportDiagnostic(String),
@@ -60,6 +61,13 @@ pub enum Command {
     InstallUpdate,
     Rollback,
     ExportLogs(String),
+}
+
+#[derive(Debug)]
+pub enum TunOption {
+    AutoRoute,
+    AutoRedirect,
+    FilterIpv6,
 }
 
 pub enum Event {
@@ -276,7 +284,7 @@ pub async fn run(
                 let activity = match &request {
                     Command::ImportSubscription { .. } => Some("Importing subscription…"),
                     Command::ActivateProfile(_) | Command::EditorFinished => Some("Applying configuration…"),
-                    Command::ToggleTun | Command::ToggleLan | Command::SetNetwork(_) => Some("Updating network settings…"),
+                    Command::ToggleTun | Command::ToggleLan | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Updating network settings…"),
                     Command::CheckUpdate => Some("Checking for updates…"),
                     Command::InstallUpdate => Some("Updating sing-box…"),
                     Command::Rollback => Some("Rolling back configuration…"),
@@ -476,6 +484,18 @@ impl Manager {
             }
             Command::ToggleTun => {
                 self.toggle_network(false).await?;
+                "TUN setting applied".into()
+            }
+            Command::ToggleTunOption(option) => {
+                let before = self.network().await;
+                let mut next = before.clone();
+                let value = match option {
+                    TunOption::AutoRoute => &mut next.tun_auto_route,
+                    TunOption::AutoRedirect => &mut next.tun_auto_redirect,
+                    TunOption::FilterIpv6 => &mut next.tun_filter_ipv6,
+                };
+                *value = !*value;
+                self.apply_network_update(before, next).await?;
                 "TUN setting applied".into()
             }
             Command::SetNetwork(text) => {

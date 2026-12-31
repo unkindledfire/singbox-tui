@@ -2,9 +2,9 @@ use ratatui::{
     Frame,
     buffer::CellWidth,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::{
@@ -13,15 +13,12 @@ use crate::{
 };
 
 use super::{
-    app::{App, Hit, HitMap, Page, Toast, display_text},
-    manage,
-    runtime::{self, bytes, log_color},
-};
-
-const EXIT_KEYS: &str = if cfg!(target_os = "linux") {
-    "q Detach  Q Stop/exit"
-} else {
-    "q/Q Stop/exit"
+    app::{App, Page, Toast, display_text},
+    chrome::{draw_footer, draw_status, draw_tabs},
+    dashboard::draw_dashboard,
+    design::{EmptyState, Hint, Theme, panel, titled_panel},
+    manage, rules,
+    runtime::{self, log_color},
 };
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
@@ -50,7 +47,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 runtime::draw_proxies(frame, content, &mut app.runtime, &mut app.hits, app.state);
         }
         Page::Profiles => manage::draw_profiles(frame, content, &mut app.management, &mut app.hits),
-        Page::Rules => manage::draw_rules(frame, content, &app.runtime.rules, &mut app.management),
+        Page::Rules => rules::draw(frame, content, app),
         Page::Connections => {
             has_rows = runtime::draw_connections(
                 frame,
@@ -60,20 +57,24 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 app.state,
             );
         }
-        Page::Logs => draw_logs(frame, content, app),
+        Page::Logs => has_rows = draw_logs(frame, content, app),
         Page::Settings => manage::draw_settings(frame, content, &mut app.management),
+    }
+    draw_footer(frame, footer, app, has_rows);
+    if let Some(menu) = &mut app.menu {
+        menu.draw(frame, content);
+        return;
     }
     if let Some(modal) = &app.management.modal {
         manage::draw_modal(frame, content, modal, app.privacy_mask);
         return;
     }
     if let Some((message, _)) = &app.confirm {
-        let popup = centered(content, 58, 6);
+        let popup = centered(content, 58, 5);
         frame.render_widget(Clear, popup);
         let inner = panel(frame, popup, " Confirm ");
         frame.render_widget(
-            Paragraph::new(format!("{message}\n\ny / Enter Confirm   Esc Cancel"))
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(message.as_ref()).wrap(Wrap { trim: false }),
             inner,
         );
         return;
@@ -82,168 +83,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
         draw_help(frame, content, app);
         return;
     }
-    draw_footer(frame, footer, app, has_rows);
     if let Some(toast) = &app.toast {
         draw_toast(frame, area, toast, app.privacy_mask);
     }
 }
 
-fn kernel_status(state: &KernelState) -> (String, Color) {
+pub(super) fn kernel_status(state: &KernelState) -> (String, Color) {
     match state {
-        KernelState::Stopped => ("Stopped".into(), Color::DarkGray),
-        KernelState::Starting => ("Starting".into(), Color::Yellow),
+        KernelState::Stopped => ("Stopped".into(), Theme::ERROR),
+        KernelState::Starting => ("Starting".into(), Theme::WARN),
         KernelState::Running { pid, attached, .. } => {
             let attached = if *attached { " · Attached" } else { "" };
-            (format!("Running (PID {pid}){attached}"), Color::Green)
+            (format!("Running (PID {pid}){attached}"), Theme::OK)
         }
-        KernelState::Failed => ("Failed".into(), Color::Red),
+        KernelState::Failed => ("Failed".into(), Theme::ERROR),
     }
-}
-
-fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let (name, color) = kernel_status(&app.state);
-    let mut segments = vec![
-        Span::styled(" boxtui  ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(name, Style::default().fg(color)),
-    ];
-    if matches!(app.state, KernelState::Running { .. })
-        && app.runtime.health != Some(crate::clash_api::Health::Online)
-        && let Some((health, color)) = app.runtime.health_label()
-    {
-        let health = format!(" │ {health}");
-        let available = area.width.saturating_sub(status_width(&segments));
-        if available > 3 {
-            segments.push(Span::styled(
-                elide(&health, available),
-                Style::default().fg(color),
-            ));
-        }
-    }
-    let data = &app.management.snapshot;
-    let mut network = Vec::with_capacity(3);
-    if let Some(mode) = app.runtime.mode {
-        network.push(mode.to_string());
-    }
-    if data.mixed_port != 0 {
-        network.push(format!(":{}", data.mixed_port));
-    }
-    if data.lan && !network.is_empty() {
-        network.push("LAN".into());
-    }
-    if app.privacy_mask {
-        network.push("Privacy".into());
-    }
-
-    let test_progress = app.runtime.latency_status();
-    let activity = app
-        .checking_config
-        .then_some("Checking configuration…")
-        .or(app.management.busy)
-        .or(test_progress.as_deref())
-        .or(app.runtime.busy);
-    let available = area.width.saturating_sub(status_width(&segments));
-    let mut separator = "  │  ";
-    let mut network_label = if network.is_empty() {
-        String::new()
-    } else {
-        format!("{separator}{}", network.join("  "))
-    };
-    let mut activity_label = activity.map(|activity| format!("{separator}{activity}"));
-    if let Some(activity) = activity
-        && network_label.cell_width() + activity_label.as_deref().unwrap_or("").cell_width()
-            > available
-    {
-        separator = " │ ";
-        if !network.is_empty() {
-            network_label = format!("{separator}{}", network.join(" "));
-        }
-        activity_label = Some(format!("{separator}{}", compact_activity(activity)));
-    }
-
-    if fits_status(&segments, &network_label, area.width) {
-        segments.push(Span::raw(network_label));
-    }
-    if let Some(label) = activity_label {
-        let available = area.width.saturating_sub(status_width(&segments));
-        if available > separator.cell_width() {
-            segments.push(Span::styled(
-                elide(&label, available),
-                Style::default().fg(Color::LightBlue),
-            ));
-        }
-    }
-    let rates = format!(
-        "  │  ↑ {}/s  ↓ {}/s",
-        bytes(app.runtime.traffic.up),
-        bytes(app.runtime.traffic.down)
-    );
-    let rates = if area.width >= 100
-        && matches!(app.state, KernelState::Running { .. })
-        && !app.runtime.stale()
-        && fits_status(&segments, &rates, area.width)
-    {
-        rates
-    } else {
-        String::new()
-    };
-    let width = area.width.saturating_sub(rates.cell_width());
-    let config_name = app
-        .config_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let profile = display_text(data.active_profile.as_deref().unwrap_or(&config_name));
-    let profile = privacy::display(&profile, app.privacy_mask);
-    let prefix = "  │  ";
-    let available = width.saturating_sub(status_width(&segments) + prefix.cell_width());
-    if !profile.is_empty() && available >= 8 {
-        segments.push(Span::styled(
-            format!("{prefix}{}", elide(&profile, available)),
-            Style::default().fg(Color::Gray),
-        ));
-    }
-    segments.push(Span::raw(rates));
-    let status = Line::from(segments);
-    let shortcut_width = EXIT_KEYS.cell_width() + 2;
-    let show_exit_keys = app.page != Page::Dashboard
-        && !app.help
-        && app.confirm.is_none()
-        && app.management.modal.is_none()
-        && active_search(app).is_none();
-    let area = if show_exit_keys
-        && status.width() + usize::from(shortcut_width) <= usize::from(area.width)
-    {
-        let [status, shortcuts] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(shortcut_width)])
-                .areas(area);
-        frame.render_widget(Line::raw(EXIT_KEYS).right_aligned(), shortcuts);
-        status
-    } else {
-        area
-    };
-    frame.render_widget(status, area);
-}
-
-fn compact_activity(activity: &str) -> &str {
-    match activity {
-        "Checking configuration…" => "Checking config…",
-        "Applying configuration…" => "Applying config…",
-        "Rolling back configuration…" => "Rolling back…",
-        "Fetching subscriptions…" => "Fetching subs…",
-        "Importing subscription…" => "Importing sub…",
-        "Updating network settings…" => "Network update…",
-        "Checking for updates…" => "Checking update…",
-        "Refreshing runtime data…" => "Refreshing data…",
-        activity => activity,
-    }
-}
-
-fn status_width(segments: &[Span<'_>]) -> u16 {
-    segments.iter().map(|span| span.content.cell_width()).sum()
-}
-
-fn fits_status(segments: &[Span<'_>], extra: &str, width: u16) -> bool {
-    status_width(segments) + extra.cell_width() <= width
 }
 
 pub(super) fn elide(text: &str, width: u16) -> String {
@@ -268,405 +122,86 @@ pub(super) fn elide(text: &str, width: u16) -> String {
     result
 }
 
+/// Keep complete graphemes at the cursor end of a long input or file path.
+pub(super) fn tail(text: &str, width: u16) -> &str {
+    let mut remaining = text.cell_width();
+    let mut start = 0;
+    for grapheme in Span::raw(text).styled_graphemes(Style::default()) {
+        if remaining <= width {
+            break;
+        }
+        remaining = remaining.saturating_sub(grapheme.symbol.cell_width());
+        start += grapheme.symbol.len();
+    }
+    &text[start..]
+}
+
 pub(super) fn column(text: &str, width: u16) -> String {
     let mut text = elide(text, width);
     text.push_str(&" ".repeat(usize::from(width - text.cell_width())));
     text
 }
 
-fn draw_tabs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let titles = if area.width >= 77 {
-        [
-            "1 Dashboard",
-            "2 Proxies",
-            "3 Profiles",
-            "4 Rules",
-            "5 Connections",
-            "6 Logs",
-            "0 Settings",
-        ]
-    } else if area.width >= 53 {
-        [
-            "1 Dash", "2 Proxy", "3 Files", "4 Rules", "5 Conn", "6 Logs", "0 Setup",
-        ]
-    } else {
-        ["1", "2", "3", "4", "5", "6", "0"]
-    };
-    let mut x = area.left();
-    let divider = if area.width < 13 { "" } else { " " };
-    let mut segments = Vec::new();
-    for (page, title) in Page::ALL.into_iter().zip(titles) {
-        let width = title.len() as u16;
-        let style = if page == app.page {
-            Style::default()
-                .fg(Color::LightBlue)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
+fn draw_logs(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> bool {
+    let logs = &mut app.logs;
+    let badges = if matches!(app.state, KernelState::Running { .. }) {
+        let level = match logs.level {
+            Some("debug") => "Debug",
+            Some("info") => "Info",
+            Some("warning") => "Warn",
+            Some("error") => "Error",
+            _ => "All",
         };
-        segments.push(Span::styled(title, style));
-        segments.push(Span::raw(divider));
-        let hit = Rect { x, width, ..area }.intersection(area);
-        if !hit.is_empty() {
-            app.hits.0.push((hit, Hit::Page(page)));
-        }
-        x = x.saturating_add(width + divider.len() as u16);
-    }
-    frame.render_widget(Line::from(segments), area);
-}
-
-fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let mut details = vec![
-        detail("Status", kernel_status(&app.state).0),
-        detail("Version", app.version.as_deref().unwrap_or("Unavailable")),
-    ];
-    if let KernelState::Running { since, .. } = app.state {
-        if let Some((health, color)) = app.runtime.health_label() {
-            details.push(detail(
-                "Clash API",
-                Span::styled(health, Style::default().fg(color)),
-            ));
-        }
-        let seconds = since.elapsed().as_secs();
-        let elapsed = format!(
-            "{:02}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        );
-        details.push(detail("Uptime", elapsed));
-        if let Some(bytes) = app.runtime.memory.or(app.memory) {
-            details.push(detail(
-                "Memory",
-                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)),
-            ));
-        }
-    }
-    if matches!(app.state, KernelState::Stopped | KernelState::Failed) {
-        let snapshot = &app.management.snapshot;
-        if app.version.is_some() {
-            let next = if snapshot.has_config {
-                "s Start sing-box"
-            } else if snapshot.profiles.is_empty() {
-                "3 Profiles · A Create a profile"
-            } else {
-                "3 Profiles · → then Enter to apply"
-            };
-            details.push(Line::styled(next, Style::default().fg(Color::LightBlue)));
-        }
-        if snapshot.subscriptions.is_empty()
-            && snapshot.local_nodes == 0
-            && (!snapshot.has_config || snapshot.active_profile.is_some())
-        {
-            details.push(Line::styled(
-                "3 Profiles · a Import a subscription",
-                Style::default().fg(Color::Gray),
-            ));
-        }
-    }
-    details.push(detail(
-        "Config",
-        privacy::display(
-            &display_text(&app.config_path.to_string_lossy()),
-            app.privacy_mask,
-        )
-        .into_owned(),
-    ));
-    let (kernel, network, traffic, quotas) = if area.width >= 58 && area.height >= 9 {
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(51), Constraint::Min(0)]).areas(area);
-        let [kernel, network] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(5)]).areas(left);
-        let quota_height = if app.management.snapshot.subscriptions.is_empty() {
-            0
+        let (status, color) = if logs.pause_at.is_some() {
+            (" PAUSED ", Theme::WARN)
         } else {
-            (right.height / 3).max(3)
+            (" LIVE ", Theme::OK)
         };
-        let [traffic, quotas] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(quota_height)]).areas(right);
-        (kernel, network, traffic, quotas)
+        vec![
+            Span::styled(
+                format!(" Level: {level} "),
+                Theme::tab(logs.level.is_some()),
+            ),
+            Span::styled(status, color),
+        ]
     } else {
-        let [kernel, traffic, network] = Layout::vertical([
-            Constraint::Length((area.height / 2).max(3)),
-            Constraint::Fill(1),
-            Constraint::Length(u16::from(area.height >= 12) * 4),
-        ])
-        .areas(area);
-        (kernel, network, traffic, Rect::default())
+        Vec::new()
     };
-    let inner = panel(frame, kernel, " Kernel ");
-    if !inner.is_empty() {
-        let [actions, info] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-        draw_kernel_actions(frame, actions, &mut app.hits);
-        if let Some(release) = &app.management.snapshot.release {
-            details.insert(2, detail("Latest", display_text(release)));
-        }
-        frame.render_widget(Paragraph::new(details).wrap(Wrap { trim: true }), info);
+    let inner = titled_panel(frame, area, " Logs ", false, Line::from(badges));
+    let horizontal = logs.horizontal;
+    let filtered = !logs.query.is_empty() || logs.level.is_some();
+    let entries = logs.visible(inner.height);
+    if entries.is_empty() {
+        let empty = if filtered {
+            EmptyState::new(
+                "No matching output",
+                "Change the level or clear your search.",
+                None,
+            )
+        } else if matches!(app.state, KernelState::Stopped | KernelState::Failed) {
+            EmptyState::stopped("Start sing-box to see live logs.")
+        } else {
+            EmptyState::new("No output yet", "New log entries will appear here.", None)
+        };
+        empty.draw(frame, inner);
+        return false;
     }
-    if !traffic.is_empty() {
-        runtime::draw_traffic(frame, traffic, &app.runtime);
-    }
-    if !network.is_empty() {
-        manage::draw_network(frame, network, app);
-    }
-    if !quotas.is_empty() {
-        manage::draw_overview(frame, quotas, &app.management.snapshot);
-    }
-}
-
-fn draw_kernel_actions(frame: &mut Frame<'_>, area: Rect, hits: &mut HitMap) {
-    let labels = if area.width >= 39 {
-        ["[U] Download / update", "[u] Check release"]
-    } else if area.width >= 30 {
-        ["[U] Download", "[u] Check release"]
-    } else {
-        ["[U] Download", "[u] Check"]
-    };
-    let style = Style::default().fg(Color::Cyan);
-    let mut column = area.x;
-    for (text, hit) in labels
+    let lines = entries
         .into_iter()
-        .zip([Hit::DownloadKernel, Hit::CheckKernelRelease])
-    {
-        let width = (text.len() as u16).min(area.right().saturating_sub(column));
-        if width == 0 {
-            break;
-        }
-        let button = Rect::new(column, area.y, width, 1);
-        frame.render_widget(Line::styled(text, style), button);
-        hits.0.push((button, hit));
-        column = button.right().saturating_add(1);
-    }
-}
-
-fn detail<'a>(label: &'a str, value: impl Into<Span<'a>>) -> Line<'a> {
-    Line::from(vec![
-        Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("  "),
-        value.into(),
-    ])
-}
-
-fn draw_logs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let title = if app.logs.pause_at.is_some() {
-        " Kernel output · paused "
-    } else if let Some(level) = app.logs.level {
-        return draw_log_entries(frame, area, app, format!(" Kernel output · {level} "));
-    } else if app.logs.following() {
-        " Kernel output "
-    } else {
-        " Kernel output · scrolled "
-    };
-    draw_log_entries(frame, area, app, title);
-}
-
-fn draw_log_entries(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &mut App,
-    title: impl Into<Line<'static>>,
-) {
-    let inner = panel(frame, area, title);
-    let horizontal = app.logs.horizontal;
-    let privacy_mask = app.privacy_mask;
-    let entries = app.logs.visible(inner.height);
-    let lines = if entries.is_empty() {
-        vec![Line::raw(
-            if app.logs.query.is_empty() && app.logs.level.is_none() {
-                "No kernel output"
-            } else {
-                "No matching output"
-            },
-        )]
-    } else {
-        entries
-            .into_iter()
-            .map(|entry| {
-                let color = match entry.label.as_str() {
-                    "stdout" => Color::Cyan,
-                    "stderr" => Color::Yellow,
-                    level => log_color(level),
-                };
-                Line::from(vec![
-                    Span::styled(entry.label.as_str(), Style::default().fg(color)),
-                    Span::raw("  "),
-                    Span::raw(entry.display(privacy_mask)),
-                ])
-            })
-            .collect()
-    };
+        .map(|entry| {
+            let color = match entry.label.as_str() {
+                "stdout" => Theme::ACCENT,
+                "stderr" => Theme::WARN,
+                level => log_color(level),
+            };
+            Line::from(vec![
+                Span::styled(column(&entry.label, 9), color),
+                Span::raw(entry.display(app.privacy_mask)),
+            ])
+        })
+        .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines).scroll((0, horizontal)), inner);
-}
-
-fn active_search(app: &App) -> Option<&str> {
-    match app.page {
-        Page::Proxies if app.runtime.proxies.search.active => {
-            Some(&app.runtime.proxies.search.query)
-        }
-        Page::Connections if app.runtime.connections.search.active => {
-            Some(&app.runtime.connections.search.query)
-        }
-        Page::Logs if app.logs.searching => Some(&app.logs.query),
-        _ => None,
-    }
-}
-
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, has_rows: bool) {
-    let style = Style::default().fg(Color::Gray);
-    if let Some(query) = active_search(app) {
-        let keys = if area.width >= 34 {
-            "Enter Apply  Esc Clear"
-        } else {
-            "Esc Clear"
-        };
-        let [hints, input] = Layout::horizontal([
-            Constraint::Length(keys.cell_width() + 2),
-            Constraint::Min(0),
-        ])
-        .areas(area);
-        frame.render_widget(Line::raw(keys).style(style), hints);
-        let query = if app.privacy_mask && !query.is_empty() {
-            format!("/{}▏", privacy::HIDDEN)
-        } else {
-            format!("/{}▏", display_text(query))
-        };
-        let offset = query.cell_width().saturating_sub(input.width);
-        frame.render_widget(
-            Paragraph::new(query).style(style).scroll((0, offset)),
-            input,
-        );
-        return;
-    }
-
-    let filter = match app.page {
-        Page::Proxies => &app.runtime.proxies.search.query,
-        Page::Connections => &app.runtime.connections.search.query,
-        Page::Logs => &app.logs.query,
-        _ => "",
-    };
-    let kernel_action = if matches!(
-        app.state,
-        KernelState::Running { .. } | KernelState::Starting
-    ) {
-        "x Stop"
-    } else {
-        "s Start"
-    };
-    let actions: String = match app.page {
-        Page::Proxies => {
-            let focus = if app.runtime.proxies.focus_nodes {
-                "← Groups"
-            } else {
-                "→/Enter Nodes  ↑/↓ Move"
-            };
-            let single = if app.runtime.proxies.focus_nodes && has_rows {
-                "  Enter Select  t Test  s Sort"
-            } else if has_rows {
-                "  t Test"
-            } else {
-                ""
-            };
-            let group = if app.runtime.has_proxy_group_nodes() {
-                "  T Group"
-            } else {
-                ""
-            };
-            format!("{focus}{single}{group}  / Search  R Refresh")
-        }
-        Page::Connections => {
-            let pause = if app.runtime.connections.paused {
-                "Resume"
-            } else {
-                "Pause"
-            };
-            let can_disconnect_filtered = app.runtime.connections.can_disconnect_filtered();
-            let selected = match (has_rows, can_disconnect_filtered, area.width < 92) {
-                (true, true, true) => "s Sort  x Close  ",
-                (true, _, _) => "s Sort  x Disconnect  ",
-                _ => "",
-            };
-            let filtered = if can_disconnect_filtered {
-                "D Filtered  "
-            } else {
-                ""
-            };
-            format!("{selected}{filtered}X All  Space {pause}  / Search")
-        }
-        Page::Profiles if app.management.focus_profiles => {
-            "← Subscriptions  Enter Apply  A New profile  e Edit  p Preview".into()
-        }
-        Page::Profiles => "→ Profiles  a Add subscription  r Refresh  Space Toggle  e Edit".into(),
-        Page::Rules => "a Routing/rule sets  d DNS  n Inbounds  R Refresh".into(),
-        Page::Settings => "n Network  e Edit settings  M Mirror  u/U Check/download".into(),
-        Page::Dashboard if area.width < 74 => {
-            format!("{EXIT_KEYS}  {kernel_action}  U Download  F2 Doctor")
-        }
-        Page::Dashboard => {
-            format!("{EXIT_KEYS}  {kernel_action}  v Check  U Download  F2 Doctor  F8 Mask")
-        }
-        Page::Logs => "d/i/w/e Levels  Space Pause  / Search  E Export  C Copy".into(),
-    };
-    let help = "  ? Help";
-    let clear = if filter.is_empty() {
-        ""
-    } else if actions.cell_width() + "Esc Clear filter  ".cell_width() + help.cell_width()
-        > area.width
-    {
-        "Esc Clear  "
-    } else {
-        "Esc Clear filter  "
-    };
-    let actions = format!("{clear}{actions}");
-    let text = if area.width >= 24 {
-        let width = area.width.saturating_sub(help.cell_width());
-        format!("{}{help}", elide(&actions, width))
-    } else {
-        elide(&actions, area.width)
-    };
-    frame.render_widget(Line::raw(text).style(style), area);
-}
-
-pub(super) fn panel(frame: &mut Frame<'_>, area: Rect, title: impl Into<Line<'static>>) -> Rect {
-    if area.width < 4 || area.height < 3 {
-        return area;
-    }
-    draw_panel(frame, area, Block::bordered().title(title))
-}
-
-fn draw_panel(frame: &mut Frame<'_>, area: Rect, block: Block<'_>) -> Rect {
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    inner
-}
-
-pub(super) fn focus_panel(frame: &mut Frame<'_>, area: Rect, title: &str, focused: bool) -> Rect {
-    if area.width < 4 || area.height < 3 {
-        return area;
-    }
-    let (label, style) = if focused {
-        (
-            format!(" ▸ {title} "),
-            Style::default().fg(Color::LightBlue),
-        )
-    } else {
-        (format!(" {title} "), Style::default().fg(Color::DarkGray))
-    };
-    draw_panel(
-        frame,
-        area,
-        Block::bordered()
-            .title(Span::styled(label, style))
-            .border_style(style),
-    )
-}
-
-pub(super) fn focus_row(selected: bool, focused: bool) -> Style {
-    match (selected, focused) {
-        (true, true) => Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        (true, false) => Style::default().add_modifier(Modifier::BOLD),
-        (false, _) => Style::default(),
-    }
+    true
 }
 
 pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -681,63 +216,89 @@ pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let keys = match app.page {
-        Page::Dashboard => {
-            "u / U           Check / download sing-box\ns / x / r       Start / Stop / Restart kernel\nm               Cycle routing mode\nL / T / P       LAN / TUN / System proxy"
-        }
-        Page::Proxies if app.runtime.proxies.focus_nodes => {
-            "←               Focus groups\nEnter           Select node\ns               Sort nodes\nt / T           Test node / whole group\nR               Refresh runtime data\nx / r           Stop / Restart kernel\n/ / Esc         Search / Clear filter"
-        }
-        Page::Proxies => {
-            "→ / Enter       Focus nodes\ns               Sort nodes\nt / T           Test node / whole group\nR               Refresh runtime data\nx / r           Stop / Restart kernel\n/ / Esc         Search / Clear filter"
-        }
-        Page::Profiles if app.management.focus_profiles => {
-            "←               Focus subscriptions\nEnter           Apply profile\nA / a           New profile / Add subscription\ne / x / o       Edit / Delete / Edit native JSON\ni / p / B       Import node / Preview / Roll back\ns               Start kernel"
-        }
-        Page::Profiles => {
-            "→ / Enter       Focus profiles, then apply\na / A           Add subscription / New profile\ne / x           Edit / Delete subscription\nr / Space       Refresh / Toggle subscription\ni / p / B       Import node / Preview / Roll back\ns               Start kernel"
-        }
-        Page::Rules => {
-            "a / d / n       Edit routing / DNS / inbounds\nR               Refresh runtime rules\ns / x / r       Start / Stop / Restart kernel"
-        }
-        Page::Connections => {
-            "s               Sort by rate, traffic, age, rule or host\nSpace           Pause or resume updates\nx / D / X       Disconnect selected / filtered / all\n/ / Esc         Search / Clear filter\nr               Restart kernel"
-        }
-        Page::Logs => {
-            "d / i / w / e   Toggle debug / info / warning / error\nSpace           Pause or resume following\n← / →           Scroll horizontally\n/ / Esc         Search / Clear filter\nE / C           Export / copy matching log entries\ns / x / r       Start / Stop / Restart kernel"
-        }
-        Page::Settings => {
-            "n               Edit network settings\ne / M           Edit settings / Toggle download mirror\nu / U           Check / download sing-box\n← / →           Scroll horizontally\ns / x / r       Start / Stop / Restart kernel"
-        }
+    let global: &[Hint] = &[
+        ("1–6 / 7 or 0", "Open page / Settings"),
+        ("h / l", "Previous / next page"),
+        ("↑↓ / j k", "Move selection or scroll"),
+        ("Home / End", "First / last"),
+        (":", "Actions · updates, Doctor, privacy and more"),
+        ("s", "Start when stopped"),
+        ("q", "Quit · choose how to exit when running"),
+        ("Esc", "Close or cancel"),
+    ];
+    let keys: &[Hint] = match app.page {
+        Page::Dashboard => &[
+            ("↑↓ / Enter", "Select and run a Quick Start step"),
+            ("x / r", "Stop / restart"),
+            ("m", "Change mode"),
+        ],
+        Page::Proxies => &[
+            ("Tab / ← →", "Switch pane"),
+            ("Enter", "Open group / select node"),
+            ("t", "Test node"),
+            ("/  Esc", "Search / clear filter"),
+            (":", "Group test, sort and refresh"),
+        ],
+        Page::Profiles => &[
+            ("Tab / ← →", "Switch pane"),
+            ("a", "Add subscription, nodes or profile"),
+            ("Space", "Toggle subscription"),
+            ("Enter / e", "Apply profile / edit selected item"),
+            (":", "Refresh, delete, preview and roll back"),
+        ],
+        Page::Rules => &[("←/→", "Switch section"), ("Enter", "Edit local template")],
+        Page::Connections => &[
+            ("/  Esc", "Search / clear filter"),
+            ("Space", "Pause / resume"),
+            ("x", "Disconnect selected connection"),
+            (":", "Sort, close filtered or close all"),
+        ],
+        Page::Logs => &[
+            ("f", "Cycle level · All, Debug, Info, Warn, Error"),
+            ("/  Esc", "Search / clear filter"),
+            ("Space", "Pause / resume"),
+            ("← →", "Pan across long lines"),
+            (":", "Copy or export matching logs"),
+        ],
+        Page::Settings => &[
+            ("Space", "Toggle selected setting"),
+            ("Enter", "Edit, toggle or run selected action"),
+            (":", "Additional settings and tools"),
+        ],
     };
-    let exits = if cfg!(target_os = "linux") {
-        "q               Exit UI and keep sing-box running\nQ / Ctrl+C      Stop sing-box and exit"
-    } else {
-        "q / Q / Ctrl+C  Stop sing-box and exit"
-    };
-    let height = 9 + (exits.lines().count() + keys.lines().count()) as u16;
-    let popup = centered(area, 62, height);
+    let popup = centered(area, 66, (global.len() + keys.len() + 3) as u16);
     frame.render_widget(Clear, popup);
     let inner = panel(frame, popup, " Shortcuts ");
-    frame.render_widget(
-        Paragraph::new(format!("? / Esc         Close help\n1–6 / 0         Open page / Settings\nTab / h / l     Switch tab\n↑↓ / j/k / g/G  Move / Jump\nv               Check configuration\nF2 / F8         Diagnostics / Privacy mask\n{exits}\n\n{keys}")),
-        inner,
-    );
+    let rows = |items: &[Hint]| {
+        items
+            .iter()
+            .map(|&(key, label)| {
+                Line::from(vec![
+                    Span::styled(column(key, 18), Theme::key()),
+                    Span::styled(label, Theme::LABEL),
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut lines = rows(keys);
+    lines.push(Line::default());
+    lines.extend(rows(global));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, privacy_mask: bool) {
     let (label, color) = match toast.level {
-        NoticeLevel::Info => (" Notice ", Color::LightBlue),
-        NoticeLevel::Warning => (" Warning ", Color::Yellow),
-        NoticeLevel::Error => (" Error ", Color::Red),
+        NoticeLevel::Info => (" Notice ", Theme::ACCENT),
+        NoticeLevel::Warning => (" Warning ", Theme::WARN),
+        NoticeLevel::Error => (" Error ", Theme::ERROR),
     };
     let width = area.width.min(62);
     let max_rows = usize::from(area.height.saturating_sub(4).min(5));
-    if width < 4 || max_rows == 0 || toast.text.is_empty() {
+    if width < 6 || max_rows == 0 || toast.text.is_empty() {
         return;
     }
     let text = privacy::display(&toast.text, privacy_mask);
-    let lines = toast_lines(&text, width - 2, max_rows);
+    let lines = toast_lines(&text, width - 4, max_rows);
     let height = lines.len() as u16 + 2;
     let popup = Rect::new(
         area.right() - width,
@@ -746,13 +307,10 @@ fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, privacy_mask: bo
         height,
     );
     frame.render_widget(Clear, popup);
+    let inner = panel(frame, popup, Line::from(Span::styled(label, color)));
     frame.render_widget(
-        Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>()).block(
-            Block::bordered()
-                .title(label)
-                .border_style(Style::default().fg(color)),
-        ),
-        popup,
+        Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>()),
+        inner,
     );
 }
 
@@ -802,11 +360,11 @@ mod tests {
     use crate::{
         clash_api::{self, Group, Node},
         management,
-        ui::app::Action,
+        ui::app::{Action, Hit},
     };
 
     #[test]
-    fn dashboard_download_button_opens_confirmation() {
+    fn dashboard_actions_button_opens_kernel_maintenance() {
         for (width, height) in [(80, 24), (24, 8)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut app = App::new("config.json".into());
@@ -815,7 +373,7 @@ mod tests {
                 .hits
                 .0
                 .iter()
-                .find(|(_, hit)| matches!(hit, Hit::DownloadKernel))
+                .find(|(_, hit)| matches!(hit, Hit::Actions))
                 .unwrap();
             let click = MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -824,10 +382,11 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             };
             assert!(matches!(app.mouse(click), Action::Continue));
-            assert!(app.confirm.is_some());
+            assert!(app.menu.is_some());
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             assert!(matches!(
                 app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-                Action::Manage(management::Command::InstallUpdate)
+                Action::KernelMaintenance
             ));
         }
     }
@@ -846,13 +405,13 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let status = "Running (PID 12345) · Attached";
         assert!(row(buffer, 0).contains(status));
-        assert!(!row(buffer, 0).contains(EXIT_KEYS));
-        assert!((2..23).any(|y| row(buffer, y).contains(status)));
-        assert!(row(buffer, 23).contains(EXIT_KEYS));
+        assert!(row(buffer, 0).contains("q Quit"));
+        assert!(!(2..23).any(|y| row(buffer, y).contains("Running (PID 12345)")));
+        assert!(!row(buffer, 23).contains("q Quit"));
 
         app.page = Page::Settings;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(row(terminal.backend().buffer(), 0).contains(EXIT_KEYS));
+        assert!(row(terminal.backend().buffer(), 0).contains("q Quit"));
     }
 
     #[test]
@@ -894,6 +453,20 @@ mod tests {
         for (width, height) in [(80, 24), (120, 36)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut app = App::new("config.json".into());
+            app.state = KernelState::Running {
+                pid: 42,
+                since: std::time::Instant::now(),
+                attached: false,
+            };
+            app.runtime_event(clash_api::Event::Health(clash_api::Health::Online));
+            app.management
+                .snapshot
+                .profiles
+                .push(management::ProfileSummary {
+                    name: "Main".into(),
+                    active: true,
+                    raw: false,
+                });
             app.runtime_event(clash_api::Event::Groups(vec![Group {
                 name: "Main".into(),
                 current: "Direct".into(),
@@ -909,14 +482,14 @@ mod tests {
                     Page::Proxies,
                     "Groups",
                     "Nodes",
-                    "→/Enter Nodes",
+                    "Tab Switch pane",
                     "Enter Select",
                 ),
                 (
                     Page::Profiles,
                     "Subscriptions",
                     "Profiles",
-                    "r Refresh",
+                    "a Add",
                     "Enter Apply",
                 ),
             ] {
@@ -930,21 +503,23 @@ mod tests {
                     let buffer = terminal.backend().buffer();
                     let title = row(buffer, 2);
                     let footer = row(buffer, height - 1);
-                    assert!(title.contains(&format!("▸ {active_title}")));
-                    assert!(!title.contains(&format!("▸ {inactive_title}")));
+                    assert!(title.contains(&format!("▶ {active_title}")));
+                    assert!(!title.contains(&format!("▶ {inactive_title}")));
                     let borders = (0..width)
                         .map(|x| &buffer[(x, 2)])
                         .filter(|cell| cell.symbol() == "┌")
                         .map(|cell| cell.fg)
                         .collect::<Vec<_>>();
                     let expected_colors = if key == KeyCode::Left {
-                        [Color::LightBlue, Color::DarkGray]
+                        [Theme::ACCENT, Theme::MUTED]
                     } else {
-                        [Color::DarkGray, Color::LightBlue]
+                        [Theme::MUTED, Theme::ACCENT]
                     };
                     assert_eq!(borders, expected_colors);
                     assert!(footer.contains(shown), "{footer}");
-                    assert!(!footer.contains(absent), "{footer}");
+                    if page != Page::Profiles || key == KeyCode::Left {
+                        assert!(!footer.contains(absent), "{footer}");
+                    }
                 }
             }
         }
@@ -961,7 +536,7 @@ mod tests {
             for ch in "东京 Very long query / "
                 .repeat(6)
                 .chars()
-                .chain("q6?".chars())
+                .chain("q6?:".chars())
             {
                 assert!(matches!(
                     press(&mut app, KeyCode::Char(ch)),
@@ -972,8 +547,8 @@ mod tests {
             assert!(!app.help);
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             let footer = row(terminal.backend().buffer(), 23);
-            assert!(footer.contains("Enter Apply  Esc Clear"), "{footer}");
-            assert!(footer.contains("q6?▏"), "{footer}");
+            assert!(footer.contains("Enter Apply · Esc Clear"), "{footer}");
+            assert!(footer.contains("q6?:▏"), "{footer}");
             press(&mut app, KeyCode::Enter);
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             assert!(row(terminal.backend().buffer(), 23).contains("Esc Clear"));
@@ -996,7 +571,7 @@ mod tests {
             let buffer = terminal.backend().buffer();
             assert!(row(buffer, 0).contains("boxtui"));
             assert!(row(buffer, 1).contains("Dashboard"));
-            assert!(row(buffer, height - 1).trim().is_empty());
+            assert!(row(buffer, height - 1).contains("Esc Back"));
             assert!((2..height - 1).any(|y| row(buffer, y).contains("Preview")));
             assert!(!(2..height - 1).any(|y| row(buffer, y).contains("Shortcuts")));
 
@@ -1067,7 +642,9 @@ mod tests {
         let mut app = App::new("config.json".into());
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let stopped = row(terminal.backend().buffer(), 23);
-        assert!(stopped.contains("s Start"), "{stopped}");
+        assert!(stopped.starts_with("Enter Open · s Start"), "{stopped}");
+        assert!(stopped.ends_with(": Actions · ? Help"));
+        app.management.snapshot.has_config = true;
         app.state = KernelState::Running {
             pid: 17,
             since: std::time::Instant::now(),
@@ -1075,7 +652,7 @@ mod tests {
         };
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let running = row(terminal.backend().buffer(), 23);
-        for key in ["x Stop", "F2 Doctor", "F8 Mask", "? Help"] {
+        for key in ["x Stop", "r Restart", "m Mode", ": Actions", "? Help"] {
             assert!(running.contains(key), "{running}");
         }
     }

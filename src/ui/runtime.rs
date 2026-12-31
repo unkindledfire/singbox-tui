@@ -7,10 +7,11 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
+    buffer::CellWidth,
     layout::{Constraint, Flex, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Row, Sparkline, Table, Wrap},
+    widgets::{Row, Sparkline, Table},
 };
 
 use crate::{
@@ -23,7 +24,8 @@ use crate::{
 
 use super::{
     app::{Action, Hit, HitMap, display_text},
-    view::{column, elide, focus_panel, focus_row, panel},
+    design::{EmptyState, Theme, focus_panel, focus_row, panel, titled_panel},
+    view::{column, elide},
 };
 
 const TRAFFIC_SAMPLES: usize = 90;
@@ -153,16 +155,16 @@ impl Runtime {
     pub(super) fn health_label(&self) -> Option<(&'static str, Color)> {
         match self.health {
             None => None,
-            Some(Health::Connecting) => Some(("Connecting to API…", Color::Yellow)),
-            Some(Health::Online) => Some(("Online", Color::Green)),
-            Some(Health::Reconnecting) => Some(("Reconnecting...", Color::Yellow)),
-            Some(Health::Unauthorized) => Some(("API unauthorized", Color::Red)),
+            Some(Health::Connecting) => Some(("Connecting to API…", Theme::WARN)),
+            Some(Health::Online) => Some(("Online", Theme::OK)),
+            Some(Health::Reconnecting) => Some(("Reconnecting...", Theme::WARN)),
+            Some(Health::Unauthorized) => Some(("API unauthorized", Theme::ERROR)),
         }
     }
 
     fn empty_data_hint(&self, state: KernelState) -> Option<&'static str> {
         match state {
-            KernelState::Stopped | KernelState::Failed => Some("1 Dashboard · s Start"),
+            KernelState::Stopped | KernelState::Failed => None,
             KernelState::Starting => Some("Waiting for sing-box…"),
             KernelState::Running { .. } => match self.health {
                 None => Some("Clash API is unavailable"),
@@ -174,11 +176,11 @@ impl Runtime {
         }
     }
 
-    fn group(&self) -> Option<&Group> {
+    pub(super) fn group(&self) -> Option<&Group> {
         self.groups.get(self.proxies.group.index)
     }
 
-    fn node(&self) -> Option<&Node> {
+    pub(super) fn node(&self) -> Option<&Node> {
         self.node_at(self.proxies.node.index)
     }
 
@@ -396,9 +398,9 @@ impl Sort {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Default => "kernel order",
-            Self::Delay => "latency",
-            Self::Name => "name",
+            Self::Default => "Kernel",
+            Self::Delay => "Delay",
+            Self::Name => "Name",
         }
     }
 }
@@ -574,12 +576,12 @@ impl ConnectionSort {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Default => "",
-            Self::Traffic => " · total traffic",
-            Self::Duration => " · age",
-            Self::Rate => " · rate",
-            Self::Rule => " · rule",
-            Self::Target => " · destination",
+            Self::Default => "Default",
+            Self::Traffic => "Traffic",
+            Self::Duration => "Age",
+            Self::Rate => "Rate",
+            Self::Rule => "Rule",
+            Self::Target => "Destination",
         }
     }
 }
@@ -670,12 +672,12 @@ impl ConnectionView {
             .position(|&index| self.shown.snapshot.connections[index].id == id)
     }
 
-    fn selected(&self) -> Option<&Connection> {
+    pub(super) fn selected(&self) -> Option<&Connection> {
         let index = *self.order.get(self.cursor.index)?;
         self.shown.snapshot.connections.get(index)
     }
 
-    pub fn active(&self) -> usize {
+    pub(super) fn active(&self) -> usize {
         self.pending
             .as_ref()
             .unwrap_or(&self.shown)
@@ -688,6 +690,10 @@ impl ConnectionView {
         self.search.key(key);
         self.cursor = Cursor::default();
         self.rebuild_order(None);
+    }
+
+    pub(super) fn has_connections(&self) -> bool {
+        self.active() > 0
     }
 
     pub(super) fn can_disconnect_filtered(&self) -> bool {
@@ -798,16 +804,20 @@ pub(super) fn draw_proxies(
     hits: &mut HitMap,
     state: KernelState,
 ) -> bool {
-    let stale = runtime.stale();
+    if matches!(state, KernelState::Stopped | KernelState::Failed) {
+        let inner = panel(frame, area, " Proxies ");
+        EmptyState::stopped("Start sing-box to view strategy groups and nodes.").draw(frame, inner);
+        return false;
+    }
+
     let group_hint = runtime
         .empty_data_hint(state)
         .unwrap_or(if runtime.groups_loaded {
-            "No strategy groups"
+            "No strategy groups were reported."
         } else {
             "Waiting for strategy groups…"
         });
-    let both = area.width >= 45;
-    let (groups, nodes) = if both {
+    let (groups, nodes) = if area.width >= 52 {
         let [groups, nodes] =
             Layout::horizontal([Constraint::Percentage(34), Constraint::Min(0)]).areas(area);
         (groups, nodes)
@@ -817,158 +827,189 @@ pub(super) fn draw_proxies(
         (area, Rect::default())
     };
     if !groups.is_empty() {
-        let focused = !runtime.proxies.focus_nodes;
-        let title = if stale { "Groups · stale" } else { "Groups" };
-        let inner = focus_panel(frame, groups, title, focused);
-        let range = runtime
-            .proxies
-            .group
-            .window(runtime.groups.len(), inner.height);
-        let mut lines = Vec::new();
-        for (row, index) in range.enumerate() {
-            let group = &runtime.groups[index];
-            hits.row(inner, row, Hit::Group(group.name.clone()));
-            let name = display_label(&group.name, runtime.privacy);
-            let label = if inner.width >= 24 {
-                let kind = display_label(&group.kind, runtime.privacy);
-                let width = inner.width.saturating_sub(12);
-                format!("{}  {}", column(&name, width), elide(&kind, 10))
-            } else {
-                elide(&name, inner.width)
-            };
-            lines.push(Line::styled(
-                label,
-                focus_row(index == runtime.proxies.group.index, focused),
-            ));
-        }
-        if lines.is_empty() && focused {
-            frame.render_widget(
-                Paragraph::new(group_hint)
-                    .style(Style::default().fg(Color::Gray))
-                    .wrap(Wrap { trim: true }),
-                inner,
-            );
-        } else {
-            frame.render_widget(Paragraph::new(lines), inner);
-        }
+        draw_groups(frame, groups, runtime, hits, group_hint);
     }
     if nodes.is_empty() {
-        return false;
+        return !runtime.proxies.order.is_empty();
     }
-    let focused = runtime.proxies.focus_nodes;
-    let title = if stale { "Nodes · stale" } else { "Nodes" };
-    let inner = focus_panel(frame, nodes, title, focused);
-    let footer = u16::from(inner.height > 1);
-    let mut cursor = std::mem::take(&mut runtime.proxies.node);
-    let group = runtime.group();
-    let current = group.map(|group| group.current.as_str());
-    let node_count = runtime.proxies.order.len();
-    let range = cursor.window(node_count, inner.height - footer);
-    let protocol_width = if inner.width >= 30 { 12 } else { 0 };
-    let delay_width = inner.width.min(10);
-    let name_width = inner.width.saturating_sub(delay_width + protocol_width + 2);
-    let mut lines = Vec::new();
+    draw_nodes(frame, nodes, runtime, hits, group_hint)
+}
+
+fn draw_groups(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    runtime: &mut Runtime,
+    hits: &mut HitMap,
+    hint: &str,
+) {
+    let focused = !runtime.proxies.focus_nodes && !runtime.groups.is_empty();
+    let title = if runtime.stale() {
+        "Groups · stale"
+    } else {
+        "Groups"
+    };
+    let inner = focus_panel(frame, area, title, focused);
+    if runtime.groups.is_empty() {
+        EmptyState::new("No groups", hint, None).draw(frame, inner);
+        return;
+    }
+
+    let rows_per_group = if inner.height >= 2 { 2 } else { 1 };
+    let range = runtime
+        .proxies
+        .group
+        .window(runtime.groups.len(), inner.height / rows_per_group);
     for (row, index) in range.enumerate() {
-        let Some(node) = runtime.node_at(index) else {
-            continue;
-        };
-        if let Some(group) = group {
-            hits.row(
-                inner,
-                row,
-                Hit::Node {
-                    group: group.name.clone(),
-                    node: node.name.clone(),
+        let group = &runtime.groups[index];
+        let active = index == runtime.proxies.group.index;
+        let row = row * usize::from(rows_per_group);
+        let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, rows_per_group);
+        hits.0.push((rect, Hit::Group(group.name.clone())));
+        let marker = if active { "▎ " } else { "  " };
+        let style = focus_row(active, focused);
+        let width = inner.width.saturating_sub(2);
+        let name = display_label(&group.name, runtime.privacy);
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(marker, Theme::ACCENT),
+                Span::raw(column(&name, width)),
+            ])
+            .style(style),
+            Rect { height: 1, ..rect },
+        );
+        if rows_per_group == 2 {
+            let current = if group.current.is_empty() {
+                "—".into()
+            } else {
+                display_label(&group.current, runtime.privacy)
+            };
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(marker, Theme::ACCENT),
+                    Span::styled(column(&current, width), Theme::MUTED),
+                ])
+                .style(style),
+                Rect {
+                    y: rect.y + 1,
+                    height: 1,
+                    ..rect
                 },
             );
         }
-        let (badge, color) = match runtime.delay(node) {
-            Some(DelayResult::Measured(delay)) => {
-                let color = match delay {
-                    0..200 => Color::Green,
-                    200..500 => Color::Yellow,
-                    _ => Color::Red,
-                };
-                let value = if delay >= 1_000_000 {
-                    "≥1000 s".into()
-                } else {
-                    format!("{delay} ms")
-                };
-                (value, color)
+    }
+}
+
+fn draw_nodes(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    runtime: &mut Runtime,
+    hits: &mut HitMap,
+    hint: &str,
+) -> bool {
+    let focused = runtime.proxies.focus_nodes && !runtime.groups.is_empty();
+    let count = runtime.proxies.order.len();
+    let stale = if runtime.stale() { " · stale" } else { "" };
+    let title = format!(" Nodes ({count}){stale} ");
+    let right = Line::styled(
+        format!(" Sort: {} ", runtime.proxies.sort.label()),
+        Theme::MUTED,
+    );
+    let inner = titled_panel(frame, area, title, focused, right);
+    if count == 0 {
+        let (title, reason) = match runtime.group() {
+            Some(group) if !group.nodes.is_empty() => {
+                ("No matching nodes", "Try a different search.")
             }
-            Some(DelayResult::TimedOut) => ("timeout".into(), Color::Red),
-            Some(DelayResult::Failed) => ("API error".into(), Color::Red),
-            None => ("unmeasured".into(), Color::Gray),
+            Some(_) => ("No nodes in group", "Choose another strategy group."),
+            None => ("No nodes", hint),
         };
-        let fastest = runtime.proxies.fastest == runtime.proxies.order.get(index).copied();
-        let current_marker = if current == Some(node.name.as_str()) {
-            '●'
-        } else {
-            ' '
-        };
-        let best_marker = if fastest { '★' } else { ' ' };
-        let name = format!(
-            "{current_marker}{best_marker} {}",
-            display_label(&node.name, runtime.privacy)
-        );
-        let mut spans = Vec::new();
-        if name_width > 0 {
-            spans.push(Span::raw(format!("{}  ", column(&name, name_width))));
+        EmptyState::new(title, reason, None).draw(frame, inner);
+        return false;
+    }
+
+    let header_height = u16::from(inner.height >= 2);
+    let mut cursor = std::mem::take(&mut runtime.proxies.node);
+    let range = cursor.window(count, inner.height.saturating_sub(header_height));
+    let protocol_width = if inner.width >= 30 { 13 } else { 0 };
+    let delay_width = if inner.width >= 15 { 10 } else { 0 };
+    let name_width = inner
+        .width
+        .saturating_sub(protocol_width + delay_width)
+        .min(40);
+    if header_height > 0 {
+        let mut header = column("   Node", name_width);
+        if protocol_width > 0 {
+            header.push_str(&column("Protocol", protocol_width));
         }
+        if delay_width > 0 {
+            header.push_str(&column("Delay", delay_width));
+        }
+        frame.render_widget(
+            Line::styled(header, Theme::MUTED),
+            Rect { height: 1, ..inner },
+        );
+    }
+    let group = runtime.group();
+    for (row, index) in range.enumerate() {
+        let (Some(group), Some(node)) = (group, runtime.node_at(index)) else {
+            continue;
+        };
+        let row = row + usize::from(header_height);
+        hits.row(
+            inner,
+            row,
+            Hit::Node {
+                group: group.name.clone(),
+                node: node.name.clone(),
+            },
+        );
+
+        let current = group.current == node.name;
+        let fastest = runtime.proxies.fastest == runtime.proxies.order.get(index).copied();
+        let name = display_label(&node.name, runtime.privacy);
+        let mut spans = vec![
+            Span::styled(if current { "●" } else { " " }, Theme::OK),
+            Span::styled(if fastest { "★" } else { " " }, Theme::WARN),
+            Span::raw(" "),
+            Span::raw(column(&name, name_width.saturating_sub(4))),
+            Span::raw(" "),
+        ];
         if protocol_width > 0 {
             let protocol = display_label(&node.kind, runtime.privacy);
             spans.push(Span::styled(
-                format!("{}  ", column(&protocol, protocol_width - 2)),
-                Style::default().fg(Color::Gray),
+                column(&protocol, protocol_width),
+                Theme::LABEL,
             ));
         }
-        spans.push(Span::styled(
-            elide(&badge, delay_width),
-            Style::default().fg(color).add_modifier(if fastest {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-        ));
-        lines.push(Line::from(spans).style(focus_row(index == cursor.index, focused)));
-    }
-    if lines.is_empty() {
-        let hint = match group {
-            Some(group) if !group.nodes.is_empty() => Some("No matching nodes"),
-            Some(_) => Some("This group has no nodes"),
-            None if focused => Some(group_hint),
-            None => None,
-        };
-        if let Some(hint) = hint {
-            lines.push(Line::styled(hint, Style::default().fg(Color::Gray)));
+        if delay_width > 0 {
+            let (badge, color) = match runtime.delay(node) {
+                Some(DelayResult::Measured(delay)) => {
+                    let color = match delay {
+                        0..200 => Theme::OK,
+                        200..500 => Theme::WARN,
+                        _ => Theme::ERROR,
+                    };
+                    let value = if delay >= 1_000_000 {
+                        "≥1000 s".into()
+                    } else {
+                        format!("{delay} ms")
+                    };
+                    (value, color)
+                }
+                Some(DelayResult::TimedOut) => ("timeout".into(), Theme::ERROR),
+                Some(DelayResult::Failed) => ("API error".into(), Theme::ERROR),
+                None => ("unmeasured".into(), Theme::MUTED),
+            };
+            spans.push(Span::styled(column(&badge, delay_width), color));
         }
-    }
-    let paragraph = Paragraph::new(lines);
-    let paragraph = if node_count == 0 {
-        paragraph.wrap(Wrap { trim: true })
-    } else {
-        paragraph
-    };
-    frame.render_widget(
-        paragraph,
-        Rect {
-            height: inner.height - footer,
-            ..inner
-        },
-    );
-    if footer > 0 && node_count > 0 {
-        let state = runtime.proxies.sort.label();
-        frame.render_widget(
-            Line::raw(state),
-            Rect {
-                y: inner.bottom() - 1,
-                height: 1,
-                ..inner
-            },
-        );
+        let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+        frame
+            .buffer_mut()
+            .set_style(rect, focus_row(index == cursor.index, focused));
+        frame.render_widget(Line::from(spans), rect);
     }
     runtime.proxies.node = cursor;
-    node_count > 0
+    true
 }
 
 pub(super) fn draw_connections(
@@ -978,37 +1019,59 @@ pub(super) fn draw_connections(
     hits: &mut HitMap,
     state: KernelState,
 ) -> bool {
+    if matches!(state, KernelState::Stopped | KernelState::Failed) {
+        let inner = panel(frame, area, " Connections ");
+        EmptyState::stopped("Start sing-box to view live connections.").draw(frame, inner);
+        return false;
+    }
     let empty_data = runtime.empty_data_hint(state);
-    let stale = runtime.stale();
+    let live =
+        matches!(state, KernelState::Running { .. }) && runtime.health == Some(Health::Online);
     let view = &mut runtime.connections;
-    let paused_label = if view.paused { " · paused" } else { "" };
-    let stale_label = if stale { " · stale" } else { "" };
-    let title = format!(
-        " Connections{paused_label}{stale_label}{} ",
-        view.sort.label()
-    );
-    let inner = panel(frame, area, title);
+    let snapshot = &view.shown.snapshot;
+    let latest = &view.pending.as_ref().unwrap_or(&view.shown).snapshot;
+    let total = bytes(latest.upload_total.saturating_add(latest.download_total));
+    let (status, status_color) = if view.paused {
+        ("PAUSED", Theme::WARN)
+    } else if live {
+        ("LIVE", Theme::OK)
+    } else if view.received {
+        ("STALE", Theme::WARN)
+    } else {
+        ("WAITING", Theme::MUTED)
+    };
+    let count = latest.connections.len();
+    let summary = format!(" {count} open · {total} total · ");
+    let right = Line::from(vec![
+        Span::styled(summary, Theme::LABEL),
+        Span::styled(format!("{status} "), status_color),
+    ]);
+    let title = if area.width >= 66 {
+        format!(" Connections · Sort: {} ", view.sort.label())
+    } else {
+        " Connections ".into()
+    };
+    let inner = titled_panel(frame, area, title, !view.order.is_empty(), right);
     let mut cursor = std::mem::take(&mut view.cursor);
     let range = cursor.window(view.order.len(), inner.height.saturating_sub(1));
     let has_connections = !view.order.is_empty();
     if !has_connections {
-        let hint = if !view.shown.snapshot.connections.is_empty() {
-            "No matching connections"
+        let (title, reason) = if !snapshot.connections.is_empty() {
+            ("No matching connections", "Try a different search.")
         } else if view.paused {
-            "Updates paused"
+            ("Updates paused", "Resume to see the latest connections.")
+        } else if let Some(hint) = empty_data {
+            ("Connections unavailable", hint)
+        } else if view.received {
+            ("No active connections", "New connections will appear here.")
         } else {
-            empty_data.unwrap_or(if view.received {
-                "No active connections"
-            } else {
-                "Waiting for connections…"
-            })
+            (
+                "Waiting for connections",
+                "Listening for a snapshot from sing-box.",
+            )
         };
-        frame.render_widget(
-            Paragraph::new(hint)
-                .style(Style::default().fg(Color::Gray))
-                .wrap(Wrap { trim: true }),
-            inner,
-        );
+        EmptyState::new(title, reason, view.paused.then_some(("Space", "Resume")))
+            .draw(frame, inner);
     } else {
         let (up, down) = if view.sort == ConnectionSort::Rate {
             ("Up/s", "Down/s")
@@ -1092,13 +1155,13 @@ pub(super) fn draw_connections(
                         .zip(columns.iter())
                         .map(|(value, col)| elide(&value, col.width)),
                 )
-                .style(selected(index == cursor.index))
+                .style(focus_row(index == cursor.index, true))
             })
             .collect::<Vec<_>>();
         frame.render_widget(
-            Table::new(table_rows, widths).header(
-                Row::new(header.iter().copied()).style(Style::default().fg(Color::LightBlue)),
-            ),
+            Table::new(table_rows, widths)
+                .column_spacing(1)
+                .header(Row::new(header.iter().copied()).style(Style::default().fg(Theme::MUTED))),
             inner,
         );
     }
@@ -1112,57 +1175,80 @@ pub(super) fn draw_traffic(frame: &mut Frame<'_>, area: Rect, runtime: &Runtime)
     } else {
         " Traffic "
     };
-    let inner = panel(frame, area, title);
-    let [summary, up, down] = Layout::vertical([
-        Constraint::Length(inner.height.min(3)),
+    let total = bytes(runtime.total_up.saturating_add(runtime.total_down));
+    let inner = titled_panel(
+        frame,
+        area,
+        title,
+        false,
+        Line::styled(format!(" Total {total} "), Theme::MUTED),
+    );
+    if inner.is_empty() {
+        return;
+    }
+    let rates = Line::from(vec![
+        Span::styled(format!("↑ {}/s", bytes(runtime.traffic.up)), Theme::OK),
+        Span::raw("    "),
+        Span::styled(
+            format!("↓ {}/s", bytes(runtime.traffic.down)),
+            Theme::ACCENT,
+        ),
+    ]);
+    frame.render_widget(rates, Rect { height: 1, ..inner });
+
+    let graph = Rect {
+        y: inner.y + 1,
+        height: inner.height - 1,
+        ..inner
+    };
+    let legend_height = u16::from(graph.height >= 3);
+    let [up, legend, down] = Layout::vertical([
         Constraint::Fill(1),
+        Constraint::Length(legend_height),
         Constraint::Fill(1),
     ])
-    .areas(inner);
-    let lines = [
-        Line::raw(format!(
-            "↑ {}/s  ↓ {}/s",
-            bytes(runtime.traffic.up),
-            bytes(runtime.traffic.down)
-        )),
-        Line::raw(format!(
-            "Total  ↑ {}  ↓ {}",
-            bytes(runtime.total_up),
-            bytes(runtime.total_down)
-        )),
-        Line::raw(format!(
-            "{} active connections",
-            runtime.connections.active()
-        )),
-    ];
-    frame.render_widget(Paragraph::new(Vec::from(lines)), summary);
+    .areas(graph);
     let upload = newest_samples(&runtime.up, up.width);
     let download = newest_samples(&runtime.down, down.width);
-    frame.render_widget(
-        Sparkline::default()
-            .style(Style::default().fg(Color::Green))
-            .data(&upload),
-        up,
-    );
-    frame.render_widget(
-        Sparkline::default()
-            .style(Style::default().fg(Color::Cyan))
-            .data(&download),
-        down,
-    );
+    let upload_peak = upload.iter().copied().max().unwrap_or_default();
+    let download_peak = download.iter().copied().max().unwrap_or_default();
+
+    if !up.is_empty() {
+        frame.render_widget(
+            Sparkline::default()
+                .style(Style::default().fg(Theme::OK))
+                .data(&upload),
+            up,
+        );
+    }
+    if !down.is_empty() {
+        frame.render_widget(
+            Sparkline::default()
+                .style(Style::default().fg(Theme::ACCENT))
+                .data(&download),
+            down,
+        );
+    }
+    if !legend.is_empty() {
+        let mut up = format!("▲ Upload · peak {}/s", bytes(upload_peak));
+        let mut down = format!("▼ Download · peak {}/s", bytes(download_peak));
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(49), Constraint::Fill(1)]).areas(legend);
+        if up.cell_width() > left.width || down.cell_width() > right.width {
+            up = format!("▲ Peak {}/s", bytes(upload_peak));
+            down = format!("▼ Peak {}/s", bytes(download_peak));
+        }
+        frame.render_widget(Line::styled(elide(&up, left.width), Theme::OK), left);
+        frame.render_widget(
+            Line::styled(elide(&down, right.width), Theme::ACCENT).right_aligned(),
+            right,
+        );
+    }
 }
 
 fn newest_samples(samples: &VecDeque<u64>, width: u16) -> Vec<u64> {
     let first = samples.len().saturating_sub(usize::from(width));
     samples.iter().skip(first).copied().collect()
-}
-
-pub(super) fn selected(is_selected: bool) -> Style {
-    if is_selected {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::default()
-    }
 }
 
 pub(super) fn bytes(value: u64) -> String {
@@ -1186,11 +1272,11 @@ pub(super) fn bytes(value: u64) -> String {
 
 pub(super) fn log_color(level: &str) -> Color {
     match level {
-        "debug" | "trace" => Color::DarkGray,
-        "info" => Color::Cyan,
-        "warning" | "warn" => Color::Yellow,
-        "error" | "fatal" | "panic" => Color::Red,
-        _ => Color::Reset,
+        "debug" | "trace" => Theme::MUTED,
+        "info" => Theme::ACCENT,
+        "warning" | "warn" => Theme::WARN,
+        "error" | "fatal" | "panic" => Theme::ERROR,
+        _ => Theme::TEXT,
     }
 }
 
@@ -1402,11 +1488,17 @@ mod tests {
                 .iter()
                 .map(|name| Node {
                     name: (*name).into(),
-                    kind: "Direct".into(),
+                    kind: if *name == names[0] {
+                        "Shadowsocks"
+                    } else {
+                        "Hysteria2"
+                    }
+                    .into(),
                     delay: None,
                 })
                 .collect(),
         }]));
+        runtime.proxies.focus_nodes = true;
         runtime.event(Event::Delays(vec![
             (names[0].into(), DelayResult::Measured(27)),
             (names[1].into(), DelayResult::TimedOut),
@@ -1425,7 +1517,11 @@ mod tests {
                     frame.area(),
                     &mut runtime,
                     &mut hits,
-                    KernelState::Stopped,
+                    KernelState::Running {
+                        pid: 42,
+                        since: Instant::now(),
+                        attached: false,
+                    },
                 );
             })
             .unwrap();
@@ -1436,15 +1532,88 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
+        assert!(image.contains("Sort: Kernel"));
+        assert!(image.contains("Protocol"));
+        assert!(image.contains("Shadowsocks"));
+        assert!(image.contains("Hysteria2"));
         assert!(image.contains('★'));
         assert!(image.contains("27 ms"));
         assert!(image.contains("timeout"));
         assert!(image.contains("API error"));
         assert!(!image.contains("example.test"));
-        assert!(
-            hits.0
-                .iter()
-                .any(|(_, hit)| matches!(hit, Hit::Node { node, .. } if node == names[0]))
+        let (row, _) = hits
+            .0
+            .iter()
+            .find(|(_, hit)| matches!(hit, Hit::Node { node, .. } if node == names[0]))
+            .expect("visible node is clickable");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(row.x, row.y)].symbol(), "●");
+        assert_eq!(buffer[(row.x, row.y)].fg, Theme::OK);
+        assert_eq!(buffer[(row.right() - 1, row.y)].bg, Theme::SELECTION);
+    }
+    #[test]
+    fn stopped_connections_hide_cached_rows_and_hit_targets() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut runtime = Runtime {
+            health: Some(Health::Online),
+            ..Runtime::default()
+        };
+        runtime.connections.update(
+            Connections {
+                upload_total: 1024,
+                download_total: 2048,
+                connections: vec![connection("first", "first.example.test", 10)],
+            },
+            Instant::now(),
         );
+        let mut hits = HitMap::default();
+        let running = KernelState::Running {
+            pid: 42,
+            since: Instant::now(),
+            attached: false,
+        };
+        terminal
+            .draw(|frame| {
+                assert!(draw_connections(
+                    frame,
+                    frame.area(),
+                    &mut runtime,
+                    &mut hits,
+                    running
+                ));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let image: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(image.contains("1 open · 3.0 KiB total · LIVE"));
+        let (row, _) = hits
+            .0
+            .iter()
+            .find(|(_, hit)| matches!(hit, Hit::Connection(id) if id == "first"))
+            .expect("connection row is clickable");
+        assert_eq!(buffer[(row.right() - 1, row.y)].bg, Theme::SELECTION);
+
+        hits.0.clear();
+        terminal
+            .draw(|frame| {
+                assert!(!draw_connections(
+                    frame,
+                    frame.area(),
+                    &mut runtime,
+                    &mut hits,
+                    KernelState::Stopped
+                ));
+            })
+            .unwrap();
+        let image: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(image.contains("Kernel stopped"));
+        assert!(!image.contains("first.example.test"));
+        assert!(hits.0.is_empty());
     }
 }

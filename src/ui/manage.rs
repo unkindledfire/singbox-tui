@@ -1,38 +1,44 @@
-use std::borrow::Cow;
+mod settings;
+
+pub(super) use settings::draw_settings;
+
+use std::{borrow::Cow, path::Path};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     buffer::CellWidth,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Clear, Gauge, Paragraph, Wrap},
 };
 
 use crate::{
-    clash_api::Rule,
     core::NoticeLevel,
-    management::{Command, Event, Snapshot, SubscriptionSummary, Template},
+    management::{Command, Event, ProfileSummary, Snapshot, SubscriptionSummary},
     privacy,
 };
 
 use super::{
     app::{Action, App, Hit, HitMap, Page, display_text},
-    runtime::{Cursor, bytes, selected},
-    view::{centered, column, elide, focus_panel, focus_row, panel},
+    design::{
+        EmptyState, Hint, Theme, focus_panel, focus_row, home_path, middle_elide, panel, toggle,
+    },
+    runtime::{Cursor, bytes},
+    view::{centered, column, elide},
 };
 
 #[derive(Default)]
 pub(super) struct Management {
     pub snapshot: Snapshot,
+    pub(super) kernel_version: Option<String>,
     pub busy: Option<&'static str>,
     pub modal: Option<Modal>,
     subscriptions: Cursor,
     profiles: Cursor,
-    rules: Cursor,
+    pub(super) rules: super::rules::Rules,
     settings: Cursor,
-    settings_horizontal: u16,
     pub(super) focus_profiles: bool,
 }
 
@@ -173,7 +179,7 @@ impl FormInput {
             Span::raw("▏"),
             Span::raw(after),
         ])
-        .style(selected(true))
+        .style(focus_row(true, true))
     }
 
     fn private_line(&self, width: u16) -> Line<'static> {
@@ -181,7 +187,8 @@ impl FormInput {
         let (before, after) = self.text.split_at(self.cursor);
         let before = before.chars().rev().take(width).count();
         let after = after.chars().take(width - before).count();
-        Line::raw(format!("{}▏{}", "•".repeat(before), "•".repeat(after))).style(selected(true))
+        Line::raw(format!("{}▏{}", "•".repeat(before), "•".repeat(after)))
+            .style(focus_row(true, true))
     }
 
     fn previous(&self) -> usize {
@@ -275,6 +282,14 @@ impl Management {
         )
     }
 
+    pub(super) fn selected_subscription(&self) -> Option<&SubscriptionSummary> {
+        self.snapshot.subscriptions.get(self.subscriptions.index)
+    }
+
+    pub(super) fn selected_profile(&self) -> Option<&ProfileSummary> {
+        self.snapshot.profiles.get(self.profiles.index)
+    }
+
     pub fn select_subscription(&mut self, name: &str) {
         if let Some(index) = self
             .snapshot
@@ -296,9 +311,9 @@ impl Management {
             }
             Event::SubscriptionImported { message, .. } => {
                 let next = if self.snapshot.profiles.is_empty() {
-                    "3 Profiles · A Create a profile"
+                    "Create a profile in Profiles"
                 } else {
-                    "3 Profiles · → then Enter to apply"
+                    "Select a profile in Profiles and press Enter to apply"
                 };
                 return Some((NoticeLevel::Info, format!("{message}\n{next}")));
             }
@@ -384,7 +399,7 @@ impl Management {
                 _ => input.key(key),
             },
             Modal::Diagnostic { text, .. }
-                if key.code == KeyCode::Char('E') && !text.is_empty() =>
+                if matches!(key.code, KeyCode::Char('e' | 'E')) && !text.is_empty() =>
             {
                 return Some(Action::Manage(Command::ExportDiagnostic(text.clone())));
             }
@@ -435,6 +450,34 @@ impl Management {
         }
     }
 
+    pub(super) fn add_subscription(&mut self) -> Action {
+        self.focus_profiles = false;
+        self.modal = Some(Modal::AddSubscription(SubscriptionInput::default()));
+        Action::Continue
+    }
+
+    pub(super) fn new_profile(&mut self) -> Action {
+        self.focus_profiles = true;
+        self.modal = Some(Modal::Form {
+            title: "New profile".into(),
+            input: FormInput::default(),
+            kind: FormKind::Profile,
+            masked: false,
+        });
+        Action::Continue
+    }
+
+    pub(super) fn import_nodes(&mut self) -> Action {
+        self.focus_profiles = false;
+        self.modal = Some(Modal::Form {
+            title: "Import raw nodes · URI or JSON".into(),
+            input: FormInput::default(),
+            kind: FormKind::Local,
+            masked: true,
+        });
+        Action::Continue
+    }
+
     pub fn key(
         &mut self,
         page: Page,
@@ -457,30 +500,10 @@ impl Management {
                         self.focus_profiles = true;
                         return Action::Continue;
                     }
-                    KeyCode::Char('a') => {
-                        self.focus_profiles = false;
-                        self.modal = Some(Modal::AddSubscription(SubscriptionInput::default()));
-                        return Action::Continue;
-                    }
-                    KeyCode::Char('A') => {
-                        self.focus_profiles = true;
-                        self.modal = Some(Modal::Form {
-                            title: "New profile".into(),
-                            input: FormInput::default(),
-                            kind: FormKind::Profile,
-                            masked: false,
-                        });
-                        return Action::Continue;
-                    }
-                    KeyCode::Char('i') => {
-                        self.modal = Some(Modal::Form {
-                            title: "Import local node · URI or JSON".into(),
-                            input: FormInput::default(),
-                            kind: FormKind::Local,
-                            masked: true,
-                        });
-                        return Action::Continue;
-                    }
+                    KeyCode::Char('a') if self.focus_profiles => return self.new_profile(),
+                    KeyCode::Char('a') => return self.add_subscription(),
+                    KeyCode::Char('A') => return self.new_profile(),
+                    KeyCode::Char('i') => return self.import_nodes(),
                     KeyCode::Char('e') if !self.focus_profiles && has_sub => {
                         Command::EditSubscription(subscription)
                     }
@@ -490,7 +513,10 @@ impl Management {
                     KeyCode::Char('o') if self.focus_profiles && has_profile => {
                         Command::EditRaw(profile)
                     }
-                    KeyCode::Char('r') if !self.focus_profiles && has_sub => {
+                    KeyCode::Char('r')
+                        if !self.focus_profiles
+                            && self.selected_subscription().is_some_and(|sub| sub.enabled) =>
+                    {
                         Command::RefreshSubscription(subscription)
                     }
                     KeyCode::Char(' ') if !self.focus_profiles && has_sub => {
@@ -498,6 +524,10 @@ impl Management {
                     }
                     KeyCode::Enter if self.focus_profiles && has_profile => {
                         Command::ActivateProfile(profile)
+                    }
+                    KeyCode::Enter if has_profile => {
+                        self.focus_profiles = true;
+                        return Action::Continue;
                     }
                     KeyCode::Char('p') => Command::Preview,
                     KeyCode::Char('B') => {
@@ -532,49 +562,8 @@ impl Management {
                     }
                 }
             }
-            Page::Rules => match code {
-                KeyCode::Char('a') => Command::EditTemplate(Template::Routing),
-                KeyCode::Char('d') => Command::EditTemplate(Template::Dns),
-                KeyCode::Char('n') => Command::EditTemplate(Template::Inbounds),
-                KeyCode::Char('R') => return Action::Runtime(crate::clash_api::Command::Refresh),
-                code => {
-                    self.rules.key(code, rule_count);
-                    return Action::Continue;
-                }
-            },
-            Page::Settings => match code {
-                KeyCode::Char('e') => Command::EditSettings,
-                KeyCode::Char('M') => Command::ToggleGithubMirror,
-                KeyCode::Char('n') => {
-                    match toml::to_string_pretty(&self.snapshot.network) {
-                        Ok(text) => {
-                            self.modal = Some(Modal::Form {
-                                title: "Network settings".into(),
-                                input: FormInput { text, cursor: 0 },
-                                kind: FormKind::Network,
-                                masked: false,
-                            });
-                        }
-                        Err(_) => {
-                            self.event(Event::Preview("Could not open network settings".into()));
-                        }
-                    }
-                    return Action::Continue;
-                }
-                KeyCode::Left => {
-                    self.settings_horizontal = self.settings_horizontal.saturating_sub(8);
-                    return Action::Continue;
-                }
-                KeyCode::Right => {
-                    self.settings_horizontal = self.settings_horizontal.saturating_add(8);
-                    return Action::Continue;
-                }
-                code => {
-                    self.settings
-                        .key(code, settings_lines(&self.snapshot).len());
-                    return Action::Continue;
-                }
-            },
+            Page::Rules => return self.rules.key(code, rule_count),
+            Page::Settings => return self.settings_key(code, confirm),
             Page::Dashboard => match code {
                 KeyCode::Char('L') => {
                     *confirm = Some((
@@ -614,10 +603,9 @@ pub(super) fn draw_profiles(
     view: &mut Management,
     hits: &mut HitMap,
 ) {
-    let split = area.width >= 57;
-    let (subscriptions, profiles) = if split {
+    let (subscriptions, profiles) = if area.width >= 57 {
         let [subscriptions, profiles] =
-            Layout::horizontal([Constraint::Percentage(60), Constraint::Min(0)]).areas(area);
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Min(0)]).areas(area);
         (subscriptions, profiles)
     } else if view.focus_profiles {
         (Rect::default(), area)
@@ -625,115 +613,210 @@ pub(super) fn draw_profiles(
         (area, Rect::default())
     };
     if !subscriptions.is_empty() {
-        let focused = !view.focus_profiles;
-        let pane = focus_panel(frame, subscriptions, "Subscriptions", focused);
-        let [list, quota, status] = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(u16::from(pane.height >= 3)),
-            Constraint::Length(u16::from(pane.height >= 5)),
-        ])
-        .areas(pane);
-        let range = view
-            .subscriptions
-            .window(view.snapshot.subscriptions.len(), list.height);
-        let mut lines = Vec::new();
-        for (row, index) in range.enumerate() {
-            hits.row(list, row, Hit::Subscription(index));
-            let sub = &view.snapshot.subscriptions[index];
-            let nodes = if sub.needs_validation {
-                format!("{} pending", sub.nodes)
-            } else {
-                format!("{} nodes", sub.nodes)
-            };
-            let name = format!(
-                "{} {}",
-                if sub.enabled { "●" } else { "○" },
-                visible(&sub.name, view.snapshot.privacy_mask)
-            );
-            lines.push(summary_row(
-                &name,
-                &nodes,
-                list.width,
-                focus_row(index == view.subscriptions.index, focused),
-            ));
-        }
-        if lines.is_empty() {
-            lines.push(Line::raw("a Import a subscription"));
-        }
-        frame.render_widget(Paragraph::new(lines), list);
-        if let Some(sub) = view.snapshot.subscriptions.get(view.subscriptions.index) {
-            let summary = quota_label(sub);
-            if let Some(total) = sub.total.filter(|total| *total > 0) {
-                let ratio = (sub.used as f64 / total as f64).min(1.0);
-                frame.render_widget(
-                    Gauge::default()
-                        .ratio(ratio)
-                        .label(summary)
-                        .gauge_style(Style::default().fg(Color::Cyan)),
-                    quota,
-                );
-            } else {
-                frame.render_widget(Line::raw(summary), quota);
-            }
-            let updated = timestamp(sub.updated_at).map_or_else(
-                || "Never updated".into(),
-                |time| {
-                    format!(
-                        "Updated {:02}-{:02} {:02}:{:02}Z",
-                        time.month() as u8,
-                        time.day(),
-                        time.hour(),
-                        time.minute()
-                    )
-                },
-            );
-            frame.render_widget(
-                Line::raw(format!("{}  ·  {updated}", expiry(sub.expire)))
-                    .style(Style::default().fg(Color::Gray)),
-                status,
-            );
-        }
+        draw_subscriptions(frame, subscriptions, view, hits);
     }
     if !profiles.is_empty() {
-        let focused = view.focus_profiles;
-        let pane = focus_panel(frame, profiles, "Profiles", focused);
-        let range = view
-            .profiles
-            .window(view.snapshot.profiles.len(), pane.height);
-        let mut lines = Vec::new();
-        for (row, index) in range.enumerate() {
-            hits.row(pane, row, Hit::Profile(index));
-            let profile = &view.snapshot.profiles[index];
-            let kind = if profile.raw { "JSON" } else { "managed" };
-            let name = format!(
-                "{} {}",
-                if profile.active { "●" } else { "○" },
-                visible(&profile.name, view.snapshot.privacy_mask)
-            );
-            lines.push(summary_row(
-                &name,
-                kind,
-                pane.width,
-                focus_row(index == view.profiles.index, focused),
-            ));
-        }
-        if lines.is_empty() {
-            lines.push(Line::raw("A Create a profile"));
-        }
-        frame.render_widget(Paragraph::new(lines), pane);
+        draw_profile_list(frame, profiles, view, hits);
     }
 }
 
-fn summary_row(name: &str, detail: &str, width: u16, style: Style) -> Line<'static> {
-    let name_width = width.saturating_sub(detail.cell_width() + 2);
-    if name_width >= 4 {
-        Line::from(vec![
-            Span::raw(format!("{}  ", column(name, name_width))),
-            Span::styled(detail.to_owned(), Style::default().fg(Color::Gray)),
-        ])
-        .style(style)
+fn draw_subscriptions(frame: &mut Frame<'_>, area: Rect, view: &mut Management, hits: &mut HitMap) {
+    let focused = !view.focus_profiles;
+    let pane = focus_panel(frame, area, "Subscriptions", focused);
+    if view.snapshot.subscriptions.is_empty() {
+        EmptyState::new(
+            "No subscriptions",
+            "Add a URL or import raw nodes",
+            focused.then_some(("a", "Add")),
+        )
+        .draw(frame, pane);
+        return;
+    }
+
+    let [list, quota, status] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::from(pane.height >= 3)),
+        Constraint::Length(u16::from(pane.height >= 5)),
+    ])
+    .areas(pane);
+    let range = view
+        .subscriptions
+        .window(view.snapshot.subscriptions.len(), list.height);
+    for (row, index) in range.enumerate() {
+        hits.row(list, row, Hit::Subscription(index));
+        let sub = &view.snapshot.subscriptions[index];
+        let nodes = if sub.needs_validation {
+            format!("{} pending", sub.nodes)
+        } else {
+            format!("{} nodes", sub.nodes)
+        };
+        let line = summary_row(
+            visible(&sub.name, view.snapshot.privacy_mask),
+            if sub.enabled { "●" } else { "○" },
+            if sub.enabled { Theme::OK } else { Theme::MUTED },
+            &nodes,
+            list.width,
+        );
+        render_list_row(
+            frame,
+            list,
+            row,
+            line,
+            index == view.subscriptions.index,
+            focused,
+        );
+    }
+
+    if let Some(sub) = view.selected_subscription() {
+        draw_quota_gauge(frame, quota, sub);
+        let updated = timestamp(sub.updated_at).map_or_else(
+            || "Never updated".into(),
+            |time| {
+                format!(
+                    "Updated {:02}-{:02} {:02}:{:02}Z",
+                    time.month() as u8,
+                    time.day(),
+                    time.hour(),
+                    time.minute()
+                )
+            },
+        );
+        let mut expiration = expiry(sub.expire);
+        if expiration.cell_width() + 3 + updated.cell_width() > status.width {
+            expiration =
+                expiry_date(sub.expire).map_or_else(|| "No expiry".into(), |date| date.to_string());
+        }
+        frame.render_widget(
+            Line::styled(
+                elide(&format!("{expiration} · {updated}"), status.width),
+                Theme::LABEL,
+            ),
+            status,
+        );
+    }
+}
+
+fn draw_profile_list(frame: &mut Frame<'_>, area: Rect, view: &mut Management, hits: &mut HitMap) {
+    let focused = view.focus_profiles;
+    let pane = focus_panel(frame, area, "Profiles", focused);
+    if view.snapshot.profiles.is_empty() {
+        EmptyState::new(
+            "No profiles",
+            "Create a profile to get started",
+            focused.then_some(("a", "Add")),
+        )
+        .draw(frame, pane);
+        return;
+    }
+    let [list, overview] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(if pane.height >= 6 { 2 } else { 0 }),
+    ])
+    .areas(pane);
+    let range = view
+        .profiles
+        .window(view.snapshot.profiles.len(), list.height);
+    for (row, index) in range.enumerate() {
+        hits.row(list, row, Hit::Profile(index));
+        let profile = &view.snapshot.profiles[index];
+        let state = if profile.active {
+            "● Active  "
+        } else {
+            "○ Inactive"
+        };
+        let color = if profile.active {
+            Theme::OK
+        } else {
+            Theme::MUTED
+        };
+        let name = visible(&profile.name, view.snapshot.privacy_mask);
+        let line = summary_row(name, state, color, profile_kind(profile), list.width);
+        render_list_row(
+            frame,
+            list,
+            row,
+            line,
+            index == view.profiles.index,
+            focused,
+        );
+    }
+
+    if let Some(profile) = view.selected_profile() {
+        let path = Path::new(&view.snapshot.data_dir)
+            .join("profiles")
+            .join(format!("{}.toml", profile.name));
+        let path = visible(&home_path(&path), view.snapshot.privacy_mask);
+        let lines = vec![
+            Line::styled("─".repeat(usize::from(overview.width)), Theme::MUTED),
+            Line::styled(middle_elide(&path, overview.width), Theme::LABEL),
+        ];
+        frame.render_widget(Paragraph::new(lines), overview);
+    }
+}
+
+fn profile_kind(profile: &ProfileSummary) -> &'static str {
+    if profile.raw { "native" } else { "managed" }
+}
+
+fn render_list_row(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    offset: usize,
+    line: Line<'static>,
+    selected: bool,
+    focused: bool,
+) {
+    let row = Rect::new(area.x, area.y + offset as u16, area.width, 1);
+    frame.render_widget(line.style(focus_row(selected, focused)), row);
+}
+
+fn summary_row(
+    name: String,
+    marker: &str,
+    marker_color: ratatui::style::Color,
+    detail: &str,
+    width: u16,
+) -> Line<'static> {
+    let marker = format!("{marker}  ");
+    let name_width = width.saturating_sub(marker.cell_width());
+    let detail_width = detail.cell_width().saturating_add(2);
+    let mut spans = vec![Span::styled(elide(&marker, width), marker_color)];
+    if name_width.saturating_sub(detail_width) >= 4 {
+        spans.push(Span::raw(column(&name, name_width - detail_width)));
+        spans.push(Span::styled(format!("  {detail}"), Theme::LABEL));
     } else {
-        Line::styled(elide(name, width), style)
+        spans.push(Span::raw(elide(&name, name_width)));
+    }
+    Line::from(spans)
+}
+
+fn quota_color(ratio: f64) -> ratatui::style::Color {
+    if ratio >= 1.0 {
+        Theme::ERROR
+    } else if ratio >= 0.8 {
+        Theme::WARN
+    } else {
+        Theme::OK
+    }
+}
+
+fn draw_quota_gauge(frame: &mut Frame<'_>, area: Rect, sub: &SubscriptionSummary) {
+    if area.is_empty() {
+        return;
+    }
+    let label = elide(&quota_label(sub), area.width);
+    if let Some(total) = sub.total.filter(|total| *total > 0) {
+        let ratio = (sub.used as f64 / total as f64).min(1.0);
+        let color = quota_color(ratio);
+        frame.render_widget(
+            Gauge::default()
+                .ratio(ratio)
+                .label(label)
+                .gauge_style(color),
+            area,
+        );
+    } else {
+        frame.render_widget(Line::styled(label, Theme::LABEL), area);
     }
 }
 
@@ -762,175 +845,91 @@ fn timestamp(timestamp: Option<u64>) -> Option<time::OffsetDateTime> {
 }
 
 pub(super) fn draw_overview(frame: &mut Frame<'_>, area: Rect, snapshot: &Snapshot) {
-    let inner = panel(frame, area, " Subscription quotas ");
-    let capacity = usize::from(inner.height);
-    let subscriptions = snapshot
-        .subscriptions
-        .iter()
-        .filter(|sub| sub.enabled)
-        .take(capacity);
-    let mut spare_rows = capacity - subscriptions.clone().count();
-    let mut lines = Vec::with_capacity(capacity);
-
-    for sub in subscriptions {
-        let name = visible(&sub.name, snapshot.privacy_mask);
-        let remaining = sub.total.map(|total| bytes(total.saturating_sub(sub.used)));
-        let date = expiry_date(sub.expire);
-        let allowance = remaining.as_ref().map_or_else(
-            || "Allowance unknown".into(),
-            |amount| format!("{amount} remaining"),
-        );
-        let expiry = date.map_or_else(
-            || "No expiry reported".into(),
-            |date| format!("Expires {date}"),
-        );
-        let details = format!("{allowance}  {expiry}");
-        let name_width = inner.width.saturating_sub(details.cell_width() + 2);
-        if name.cell_width() <= name_width && name_width > 0 {
-            lines.push(Line::raw(format!("{name}  {details}")));
-            continue;
-        }
-
-        let allowance =
-            remaining.map_or_else(|| "Quota unknown".into(), |amount| format!("{amount} left"));
-        let date = date.map_or_else(|| "No expiry".into(), |date| date.to_string());
-        let compact = format!("{allowance}  ·  {date}");
-        if spare_rows > 0 {
-            let details = if details.cell_width() <= inner.width {
-                &details
-            } else {
-                &compact
-            };
-            lines.push(Line::raw(elide(&name, inner.width)));
-            lines.push(Line::raw(elide(details, inner.width)));
-            spare_rows -= 1;
-        } else {
-            let name_width = inner.width.saturating_sub(compact.cell_width() + 2);
-            let line = if name_width >= 4 {
-                format!("{}  {compact}", elide(&name, name_width))
-            } else {
-                elide(&compact, inner.width)
-            };
-            lines.push(Line::raw(line));
-        }
+    let enabled = snapshot.subscriptions.iter().filter(|sub| sub.enabled);
+    let count = enabled.clone().count();
+    let inner = panel(frame, area, format!(" Subscription quotas ({count}) "));
+    if count == 0 {
+        EmptyState::new("No enabled subscriptions", "", Some(("3", "Open Profiles")))
+            .draw(frame, inner);
+        return;
     }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
 
-pub(super) fn draw_rules(frame: &mut Frame<'_>, area: Rect, rules: &[Rule], view: &mut Management) {
-    let inner = panel(frame, area, " Active routing rules ");
-    let range = view.rules.window(rules.len(), inner.height);
-    let lines = range
-        .map(|index| {
-            let item = &rules[index];
-            Line::styled(
-                format!(
-                    "{}  {}  →  {}",
-                    visible(&item.kind, view.snapshot.privacy_mask),
-                    visible(&item.payload, view.snapshot.privacy_mask),
-                    visible(&item.proxy, view.snapshot.privacy_mask)
-                ),
-                selected(index == view.rules.index),
-            )
-        })
-        .collect::<Vec<_>>();
-    if rules.is_empty() {
-        frame.render_widget(Line::raw("No rules reported by the running kernel"), inner);
+    let rows_per_entry = if usize::from(inner.height) / 2 >= count {
+        2
     } else {
-        frame.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-fn settings_lines(data: &Snapshot) -> [String; 15] {
-    let network = &data.network;
-    let state = |enabled| if enabled { "On" } else { "Off" };
-    let port = |port: u16| {
-        if port == 0 {
-            "—".into()
-        } else {
-            port.to_string()
-        }
+        1
     };
-    [
-        format!(
-            "[M] Download mirror  {}",
-            if data.github_mirror {
-                "v4.gh-proxy.org"
-            } else {
-                "Off"
+    let visible_count = (inner.height / rows_per_entry) as usize;
+    for (index, sub) in enabled.take(visible_count).enumerate() {
+        let y = inner.y + index as u16 * rows_per_entry;
+        let label = Rect::new(inner.x, y, inner.width, 1);
+        let name = visible(&sub.name, snapshot.privacy_mask);
+        if rows_per_entry == 2 {
+            let date =
+                expiry_date(sub.expire).map_or_else(|| "No expiry".into(), |date| date.to_string());
+            let line = summary_row(name, "●", Theme::OK, &date, inner.width);
+            frame.render_widget(line, label);
+            draw_quota_gauge(frame, Rect::new(inner.x, y + 1, inner.width, 1), sub);
+        } else {
+            // Keep the expiry and remaining quota visible even with many sources.
+            let remaining = sub.total.map_or_else(
+                || "unknown".into(),
+                |total| bytes(total.saturating_sub(sub.used)),
+            );
+            let date = expiry_date(sub.expire).map_or_else(|| "—".into(), |date| date.to_string());
+            let detail = format!("{remaining}  {date}");
+            let meter = inner.width.saturating_sub(detail.cell_width() + 10).min(9);
+            let text_width = inner.width.saturating_sub(meter + 1);
+            frame.render_widget(
+                summary_row(name, "", Theme::LABEL, &detail, text_width),
+                Rect {
+                    width: text_width,
+                    ..label
+                },
+            );
+            if meter > 0
+                && let Some(total) = sub.total.filter(|&n| n > 0)
+            {
+                let ratio = (sub.used as f64 / total as f64).min(1.0);
+                frame.render_widget(
+                    Gauge::default()
+                        .ratio(ratio)
+                        .label("")
+                        .gauge_style(quota_color(ratio)),
+                    Rect::new(inner.right() - meter, y, meter, 1),
+                );
             }
-        ),
-        format!("[F8] Privacy mask  {}", state(data.privacy_mask)),
-        format!(
-            "[n]  Network settings  ·  TUN {}  ·  LAN {}",
-            state(network.tun),
-            state(network.allow_lan)
-        ),
-        format!(
-            "TUN stack preference  {}",
-            visible(&network.tun_stack, data.privacy_mask)
-        ),
-        format!(
-            "TUN auto route  {}  ·  auto redirect  {}",
-            state(network.tun_auto_route),
-            state(network.tun_auto_redirect)
-        ),
-        format!(
-            "Filter IPv6 when disabled  {}",
-            state(network.tun_filter_ipv6)
-        ),
-        format!("Kernel  {}", visible(&data.kernel, data.privacy_mask)),
-        format!("Runtime control port  {}", port(data.api_port)),
-        format!(
-            "API secret  {}",
-            if data.has_api_secret {
-                "configured"
-            } else {
-                "unset"
-            }
-        ),
-        format!("Mixed port  {}", port(data.mixed_port)),
-        format!(
-            "Latency test URL  {}",
-            visible(&data.delay_url, data.privacy_mask)
-        ),
-        format!("Refresh interval  {} s", data.refresh_seconds),
-        format!(
-            "Data directory  {}",
-            visible(&data.data_dir, data.privacy_mask)
-        ),
-        format!("Local nodes  {}", data.local_nodes),
-        format!(
-            "Latest official release  {}",
-            data.release.as_deref().unwrap_or("unchecked")
-        ),
-    ]
+        }
+    }
 }
 
 fn visible(text: &str, privacy_mask: bool) -> String {
     display_text(&privacy::display(text, privacy_mask))
 }
 
-pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, view: &mut Management) {
-    let lines = settings_lines(&view.snapshot);
-    let inner = panel(frame, area, " Settings ");
-    let range = view.settings.window(lines.len(), inner.height);
-    frame.render_widget(
-        Paragraph::new(
-            lines[range.clone()]
-                .iter()
-                .enumerate()
-                .map(|(offset, line)| {
-                    Line::styled(
-                        line.as_str(),
-                        selected(view.settings.index == range.start + offset),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .scroll((0, view.settings_horizontal)),
-        inner,
-    );
+impl Modal {
+    pub(super) fn hints(&self, privacy_mask: bool) -> &'static [Hint] {
+        match self {
+            Self::AddSubscription(input) if input.url.is_some() => {
+                &[("Enter", "Add subscription"), ("Esc", "Back")]
+            }
+            Self::AddSubscription(_) => &[("Enter", "Next"), ("Esc", "Cancel")],
+            Self::Form {
+                kind: FormKind::Subscription(_) | FormKind::Local,
+                ..
+            } if !privacy_mask => &[
+                ("Ctrl+S", "Save"),
+                ("Esc", "Cancel"),
+                ("Ctrl+O", "Reveal/hide"),
+            ],
+            Self::Form { .. } => &[("Ctrl+S", "Save"), ("Esc", "Cancel"), ("Ctrl+U", "Clear")],
+            Self::Preview { .. } => &[("↑↓", "Scroll"), ("←→", "Pan"), ("Esc", "Back")],
+            Self::Diagnostic { text, .. } if !text.is_empty() => {
+                &[("r", "Recheck"), ("e", "Export"), ("Esc", "Back")]
+            }
+            Self::Diagnostic { .. } => &[("Esc", "Back")],
+        }
+    }
 }
 
 pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, privacy_mask: bool) {
@@ -956,9 +955,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
             masked,
             kind,
         } => {
-            let pane = panel(frame, popup, visible(title, privacy_mask));
-            let [body, footer] =
-                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(pane);
+            let body = panel(frame, popup, visible(title, privacy_mask));
             let row = input.text[..input.line_start()]
                 .bytes()
                 .filter(|byte| *byte == b'\n')
@@ -971,7 +968,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                 .skip(start)
                 .take(usize::from(body.height))
                 .map(|(index, line)| {
-                    let style = selected(index == row);
+                    let style = focus_row(index == row, true);
                     let private_network = privacy_mask && matches!(kind, FormKind::Network);
                     let contents = if private_network && !plain_network_setting(line) {
                         let key = line.split_once('=').map(|(key, _)| key.trim());
@@ -997,14 +994,6 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                 })
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(lines), body);
-            frame.render_widget(
-                Line::raw(if privacy_mask {
-                    "Ctrl+S Save  Ctrl+U Clear  Esc Cancel"
-                } else {
-                    "Ctrl+S Save  Ctrl+U Clear  Ctrl+O Reveal/hide  Esc Cancel"
-                }),
-                footer,
-            );
         }
         Modal::Preview {
             text,
@@ -1024,9 +1013,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
             } else {
                 " Preview "
             };
-            let pane = panel(frame, popup, title);
-            let [body, footer] =
-                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(pane);
+            let body = panel(frame, popup, title);
             let pending = diagnostic && text.is_empty();
             let text = if pending {
                 "Inspecting environment…"
@@ -1040,16 +1027,6 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                 .map(|line| Line::raw(visible(line, privacy_mask)))
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(lines).scroll((0, *horizontal)), body);
-            frame.render_widget(
-                Line::raw(if pending {
-                    "Esc Close"
-                } else if diagnostic {
-                    "↑/↓ Scroll  ←/→ Pan  r Recheck  E Export  Esc Close"
-                } else {
-                    "j/k Scroll  ←/→ Scroll horizontally  Esc Close"
-                }),
-                footer,
-            );
         }
     }
 }
@@ -1060,7 +1037,7 @@ fn draw_subscription_input(
     input: &SubscriptionInput,
     privacy_mask: bool,
 ) {
-    let (title, field, name, footer) = match &input.url {
+    let (title, field, name) = match &input.url {
         Some(url) => (
             " Add subscription (2/2) · URL ",
             url,
@@ -1072,23 +1049,16 @@ fn draw_subscription_input(
                     display_text(input.name.text.trim())
                 }
             )),
-            "Enter Import  Esc Back",
         ),
-        None => (
-            " Add subscription (1/2) · Name ",
-            &input.name,
-            None,
-            "Enter Next  Esc Cancel",
-        ),
+        None => (" Add subscription (1/2) · Name ", &input.name, None),
     };
     let pane = panel(frame, area, title);
-    let [label, field_area, error_area, footer_area] = Layout::vertical([
+    let [label, field_area, error_area] = Layout::vertical([
         Constraint::Length(u16::from(
             name.is_some() && pane.height >= if input.error.is_some() { 3 } else { 2 },
         )),
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(u16::from(pane.height >= 4)),
     ])
     .areas(pane);
     if let Some(name) = name {
@@ -1104,12 +1074,11 @@ fn draw_subscription_input(
     );
     if let Some(error) = input.error {
         frame.render_widget(
-            Paragraph::new(Line::styled(error, Style::new().fg(Color::Red)))
+            Paragraph::new(Line::styled(error, Style::new().fg(Theme::ERROR)))
                 .wrap(Wrap { trim: true }),
             error_area,
         );
     }
-    frame.render_widget(Line::raw(footer), footer_area);
 }
 
 fn plain_network_setting(line: &str) -> bool {
@@ -1156,19 +1125,30 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         data.mixed_port.to_string()
     };
-    let state = |enabled| if enabled { "on" } else { "off" };
     let inner = panel(frame, area, " Network ");
-    let network = format!("Mode {mode}   Mixed port {port}");
-    let mut features = format!("LAN {}   TUN {}", state(data.lan), state(data.tun));
-    let keys = if cfg!(windows) {
-        features.push_str(&format!("   Proxy {}", state(data.system_proxy)));
-        "L LAN  T TUN  P System proxy"
+    let label_width = (inner.width / 2).min(15);
+    let proxy_label = if cfg!(windows) {
+        "System proxy"
     } else {
-        "L LAN  T TUN  P Shell proxy"
+        "Shell proxy"
     };
-    let lines =
-        [network.as_str(), features.as_str(), keys].map(|line| Line::raw(elide(line, inner.width)));
-    frame.render_widget(Paragraph::new(lines.to_vec()), inner);
+    let proxy = Line::from(toggle(data.system_proxy));
+    let rows = [
+        ("Mode", Line::raw(mode)),
+        ("Mixed port", Line::raw(port)),
+        ("LAN", Line::from(toggle(data.lan))),
+        ("TUN", Line::from(toggle(data.tun))),
+        (proxy_label, proxy),
+    ];
+    for (index, (label, mut value)) in rows.into_iter().take(inner.height.into()).enumerate() {
+        value
+            .spans
+            .insert(0, Span::styled(column(label, label_width), Theme::LABEL));
+        frame.render_widget(
+            value,
+            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1179,11 +1159,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                draw_modal(
-                    frame,
-                    frame.area(),
-                    view.modal.as_ref().unwrap(),
-                    view.snapshot.privacy_mask,
+                let modal = view.modal.as_ref().unwrap();
+                let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+                    .areas(frame.area());
+                draw_modal(frame, body, modal, view.snapshot.privacy_mask);
+                frame.render_widget(
+                    crate::ui::design::hints(modal.hints(view.snapshot.privacy_mask), footer.width),
+                    footer,
                 );
             })
             .unwrap();
@@ -1210,7 +1192,7 @@ mod tests {
         for (width, height) in [(80, 24), (120, 36)] {
             let screen = modal_frame(width, height, &view);
             assert!(screen.contains("Environment diagnostics"), "{screen}");
-            assert!(screen.contains("E Export"), "{screen}");
+            assert!(screen.contains("e Export"), "{screen}");
             assert!(!screen.contains("198.51.100.27"));
             assert!(!screen.contains("private.invalid"));
         }
@@ -1285,17 +1267,15 @@ mod tests {
     }
 
     #[test]
-    fn subscription_input_opens_from_either_profiles_page_list() {
+    fn add_uses_the_focused_profiles_list() {
         let mut view = Management::default();
-        view.key(Page::Profiles, KeyCode::Right, &mut None, 0);
-        assert!(view.focus_profiles);
-
         view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
         assert!(matches!(view.modal, Some(Modal::AddSubscription(_))));
         assert!(!view.focus_profiles);
 
         view.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        view.key(Page::Profiles, KeyCode::Char('A'), &mut None, 0);
+        view.key(Page::Profiles, KeyCode::Right, &mut None, 0);
+        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
         assert!(matches!(
             view.modal,
             Some(Modal::Form {
@@ -1347,11 +1327,11 @@ mod tests {
         render(&mut terminal, &view);
         assert!(buffer_line(&terminal, 0).contains("Add subscription (2/2)"));
         assert!(buffer_line(&terminal, 1).contains("Name  Team"));
-        assert!(buffer_line(&terminal, 2).ends_with("last▏│"));
+        assert!(buffer_line(&terminal, 2).ends_with("last▏ │"));
 
         view.modal_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         render(&mut terminal, &view);
-        assert!(buffer_line(&terminal, 2).starts_with("│▏https://example.test/"));
+        assert!(buffer_line(&terminal, 2).starts_with("│ ▏https://example.test/"));
         assert!(buffer_line(&terminal, 2).ends_with('│'));
     }
 
@@ -1366,9 +1346,9 @@ mod tests {
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let message = (1..41).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        let message = (2..40).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert!(message.starts_with("Subscription name is required."));
-        assert_eq!(buffer[(1, 2)].fg, Color::Red);
+        assert_eq!(buffer[(2, 2)].fg, Theme::ERROR);
     }
 
     #[test]
@@ -1381,36 +1361,58 @@ mod tests {
     #[test]
     fn short_settings_page_can_show_last_setting() {
         let mut view = Management::default();
-        view.snapshot.release = Some("v1.0.0".into());
+        view.snapshot.local_nodes = 23;
         view.key(Page::Settings, KeyCode::End, &mut None, 0);
         let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
         terminal
-            .draw(|frame| {
-                let area = frame.area();
-                draw_settings(frame, area, &mut view);
-            })
+            .draw(|frame| draw_settings(frame, frame.area(), &mut view))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let line = (1..39).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
-        assert!(line.contains("Latest official release  v1.0.0"));
+        let line = (2..38).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert!(line.contains("Local nodes"));
+        assert!(line.contains("23"));
+        assert_eq!(buffer[(37, 2)].bg, Theme::SELECTION);
+        assert_eq!(view.settings_hint(), None);
     }
 
     #[test]
-    fn settings_exposes_the_github_download_mirror() {
+    fn settings_routes_switches_and_editable_rows_to_existing_management_flow() {
         let mut view = Management::default();
+        let mut confirm = None;
+        view.key(Page::Settings, KeyCode::Enter, &mut confirm, 0);
+        assert!(matches!(
+            confirm,
+            Some((_, Action::Manage(Command::ToggleLan)))
+        ));
+
+        view.key(Page::Settings, KeyCode::Down, &mut None, 0);
+        assert!(matches!(
+            view.key(Page::Settings, KeyCode::Char(' '), &mut None, 0),
+            Action::Manage(Command::ToggleTun)
+        ));
+        view.key(Page::Settings, KeyCode::Down, &mut None, 0);
+        assert_eq!(view.settings_hint(), Some(("Enter", "Edit")));
+        view.key(Page::Settings, KeyCode::Enter, &mut None, 0);
+        assert!(matches!(
+            view.modal,
+            Some(Modal::Form {
+                kind: FormKind::Network,
+                ..
+            })
+        ));
+        view.modal = None;
+
+        view.key(Page::Settings, KeyCode::Down, &mut None, 0);
+        view.key(Page::Settings, KeyCode::Down, &mut None, 0);
+        assert!(matches!(
+            view.key(Page::Settings, KeyCode::Char(' '), &mut None, 0),
+            Action::Manage(Command::ToggleTunOption(
+                crate::management::TunOption::AutoRoute
+            ))
+        ));
         assert!(matches!(
             view.key(Page::Settings, KeyCode::Char('M'), &mut None, 0),
             Action::Manage(Command::ToggleGithubMirror)
         ));
-        assert_eq!(
-            settings_lines(&view.snapshot)[0],
-            "[M] Download mirror  Off"
-        );
-
-        view.snapshot.github_mirror = true;
-        assert_eq!(
-            settings_lines(&view.snapshot)[0],
-            "[M] Download mirror  v4.gh-proxy.org"
-        );
     }
 }

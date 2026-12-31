@@ -1,6 +1,11 @@
 mod app;
+mod chrome;
+mod dashboard;
+mod design;
 mod manage;
+mod menu;
 mod output;
+mod rules;
 mod runtime;
 mod view;
 
@@ -78,6 +83,7 @@ pub async fn run(
         app
     });
     app.expire_notice();
+    let mut templates = rules::Reader::default();
     let mut redraw = true;
     let mut resize = None;
     let mut runtime_open = true;
@@ -85,7 +91,12 @@ pub async fn run(
     let mut clipboard: Option<String> = None;
 
     loop {
+        templates.sync(&mut app);
         tokio::select! {
+            rows = templates.next() => {
+                app.management.rules.rows = Some(rows);
+                redraw = true;
+            }
             permit = frames.reserve(), if redraw => {
                 let Ok(permit) = permit else {
                     return output.stopped().await;
@@ -174,6 +185,11 @@ fn apply(
     clipboard: &mut Option<String>,
 ) -> Option<ExitMode> {
     match action {
+        Action::CheckKernel | Action::UpdateKernel => {
+            let next = app.kernel_update(matches!(action, Action::UpdateKernel));
+            return apply(next, app, commands, services, clipboard);
+        }
+        Action::KernelMaintenance => app.menu = Some(menu::Menu::maintenance()),
         Action::Quit(mode) => return Some(mode),
         Action::Send(command) => {
             send(commands, command, "Kernel controller", app);

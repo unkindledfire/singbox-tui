@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     clash_api::{self, Connection, Connections, Group, Mode, Node, Rule, Traffic},
-    core::{Event, KernelState, LogStream, NoticeLevel},
+    core::{Command, Event, ExitMode, KernelState, LogStream, NoticeLevel},
     management::{self, ProfileSummary, Snapshot, SubscriptionSummary},
 };
 
@@ -223,7 +223,9 @@ fn submit_fixture_import(app: &mut App) {
         false,
     );
     app.page = Page::Profiles;
+    press(app, KeyCode::Left);
     press(app, KeyCode::Char('a'));
+    press(app, KeyCode::Enter);
     app.management.paste(IMPORT_NAME);
     press(app, KeyCode::Enter);
     app.management.paste("https://example.test/nodes");
@@ -271,13 +273,13 @@ fn import_completion_preserves_navigation_and_modal_focus() {
         );
         match interaction {
             Some('2') => assert!(app.page == Page::Proxies),
-            Some('a') => assert!(app.management.modal.is_some()),
+            Some('a') => assert!(app.menu.is_some()),
             Some('?') => assert!(app.help),
             None | Some('j') => {
-                let action = app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+                let action = app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
                 let expected = if interaction.is_none() { 2 } else { 1 };
                 assert!(
-                    matches!(action, Action::Manage(management::Command::RefreshSubscription(index))
+                    matches!(action, Action::Manage(management::Command::EditSubscription(index))
                     if index == expected)
                 );
             }
@@ -296,9 +298,19 @@ fn filtered_disconnect_shows_count_and_invalidates_confirmation_when_controller_
             press(&mut app, KeyCode::Char(ch));
         }
         press(&mut app, KeyCode::Enter);
-        let image = capture(&mut app, "filtered-disconnect", "D Filtered", width, height);
-        assert!(image.lines().last().unwrap().contains("/ Search"));
-        press(&mut app, KeyCode::Char('D'));
+        let image = capture(&mut app, "filtered-disconnect", ": Actions", width, height);
+        assert!(image.lines().last().unwrap().contains("Esc Clear filter"));
+        press(&mut app, KeyCode::Char(':'));
+        capture(
+            &mut app,
+            "filtered-menu",
+            "Close filtered connections",
+            width,
+            height,
+        );
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
         capture(
             &mut app,
             "filtered-confirmation",
@@ -332,6 +344,28 @@ fn capture(app: &mut App, name: &str, expected: &str, width: u16, height: u16) -
         );
         output.push_str(row.trim_end());
         output.push('\n');
+    }
+    let footer = output.lines().last().unwrap();
+    assert!(footer.ends_with(": Actions · ? Help"), "{name}: {footer}");
+    assert_eq!(footer.cell_width(), width, "{name}: {footer}");
+    let local = footer.trim_end_matches(": Actions · ? Help").trim();
+    assert!(local.split(" · ").count() <= 3, "{name}: {local}");
+    assert!(!local.contains(": Actions"), "{name}: {local}");
+    for banned in [
+        "F2",
+        "F8",
+        "q/Q",
+        "a/A",
+        "u/U",
+        "g/G",
+        "u / U",
+        "a / A",
+        "q / Q",
+        "[D]ebug",
+        "[W]arn",
+        "Stop/exit",
+    ] {
+        assert!(!output.contains(banned), "{name}: {banned}");
     }
     assert!(
         output.contains(expected),
@@ -371,25 +405,23 @@ fn review_frames() {
             (Page::Rules, "rules", "DomainSuffix"),
             (Page::Connections, "connections", "Destination"),
             (Page::Logs, "logs", "handshake expired"),
-            (Page::Settings, "settings", "/data/boxtui"),
+            (Page::Settings, "settings", "Network & TUN"),
         ] {
             app.page = page;
             let image = render(&mut app, name, expected);
+            if page == Page::Settings {
+                press(&mut app, KeyCode::End);
+                let bottom = render(&mut app, "settings-bottom", "/data/boxtui");
+                assert!(bottom.contains("Local nodes"));
+                press(&mut app, KeyCode::Home);
+            }
             if matches!(page, Page::Dashboard) {
-                let quota = image
-                    .lines()
-                    .find(|line| line.contains("海外 Overseas"))
-                    .unwrap();
-                assert_eq!(quota.contains("72.0 GiB"), width == 120);
                 assert!(image.contains("72.0 GiB") && image.contains("2030-01-01"));
-                let network = image.lines().find(|line| line.contains("L LAN")).unwrap();
-                let proxy = if cfg!(windows) {
-                    "P System proxy"
-                } else {
-                    "P Shell proxy"
-                };
-                assert!(network.contains(&format!("L LAN  T TUN  {proxy}")));
-                assert!(!network.contains("m Mode"));
+                assert!(image.contains("Mixed port") && image.contains("● Running"));
+                let legend = image.lines().find(|l| l.contains('▲')).unwrap();
+                assert!(legend.contains('▼') && legend.to_lowercase().matches("peak").count() == 2);
+                assert!(!image.contains("L LAN") && !image.contains("[U]"));
+                assert!(image.contains("→ 1.14.11"));
             }
         }
 
@@ -416,7 +448,7 @@ fn review_frames() {
         let image = render(&mut app, "proxies-filter", "No matching nodes");
         let footer = image.lines().last().unwrap();
         assert!(footer.contains("Esc Clear filter") && footer.contains("? Help"));
-        assert!(footer.contains("T Group"));
+        assert!(footer.contains(": Actions"));
         for unavailable in ["Enter Select", "t Test", "s Sort"] {
             assert!(!footer.contains(unavailable), "{footer}");
         }
@@ -425,7 +457,9 @@ fn review_frames() {
         let image = render(&mut app, "proxies-filter-cleared", "Enter Select");
         let footer = image.lines().last().unwrap();
         assert!(
-            footer.contains("t Test") && footer.contains("T Group") && footer.contains("R Refresh")
+            footer.contains("t Test")
+                && footer.contains(": Actions")
+                && footer.contains("/ Search")
         );
 
         app.page = Page::Connections;
@@ -436,7 +470,7 @@ fn review_frames() {
         press(&mut app, KeyCode::Enter);
         let image = render(&mut app, "connections-filter", "No matching connections");
         let footer = image.lines().last().unwrap();
-        assert!(footer.contains("Esc Clear filter") && footer.contains("/ Search"));
+        assert!(footer.contains("Esc Clear filter") && footer.contains(": Actions"));
         assert!(!footer.contains("Disconnect"));
         assert_eq!(image.matches("Esc Clear filter").count(), 1);
         press(&mut app, KeyCode::Char(' '));
@@ -449,7 +483,10 @@ fn review_frames() {
         app.page = Page::Profiles;
         press(&mut app, KeyCode::Right);
         render(&mut app, "profiles-profile-focus", "日常 Daily");
+        press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Char('a'));
+        render(&mut app, "add-menu", "Add subscription URL");
+        press(&mut app, KeyCode::Enter);
         app.management.paste("  测试 Lab  ");
         render(&mut app, "import-name", "测试 Lab");
         press(&mut app, KeyCode::Enter);
@@ -467,7 +504,7 @@ fn review_frames() {
         press(&mut app, KeyCode::Esc);
 
         press(&mut app, KeyCode::Char('?'));
-        render(&mut app, "help", "Refresh / Toggle subscription");
+        render(&mut app, "help", "Toggle subscription");
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Char('?'));
@@ -522,27 +559,21 @@ fn review_frames() {
         app.page = Page::Dashboard;
         let image = render(&mut app, "long-dashboard", "2030-01-01");
         let status = image.lines().next().unwrap();
-        assert!(status.contains("PID 12345") && status.contains("Attached"));
+        if width == 120 {
+            assert!(status.contains("PID 12345") && status.contains("Attached"));
+        }
         assert!(status.contains("Rule") && status.contains(":2080") && status.contains("…"));
-        assert_eq!(status.contains("↑"), width == 120);
+        assert!(status.contains("↑") && status.contains("↓") && status.contains("q Quit"));
         if width == 120 {
             assert!(status.contains("↑ 56.0 KiB/s  ↓ 448.0 KiB/s"));
         }
-        let mut quota_rows = image
-            .lines()
-            .skip_while(|row| !row.contains("Subscription quotas"))
-            .skip(1);
-        let quota_name = quota_rows.next().unwrap();
-        let quota_details = quota_rows.next().unwrap();
-        assert!(quota_name.contains("东京 Tokyo") && quota_name.contains('…'));
-        assert!(quota_details.contains("72.0 GiB") && quota_details.contains("2030-01-01"));
-        assert!(!image.contains("commands"));
-        assert!(!status.contains("Stop/exit"));
+        assert!(image.contains("东京 Tokyo") && image.contains("72.0 GiB"));
+        assert!(!image.contains("L LAN"));
 
         app.page = Page::Proxies;
         let image = render(&mut app, "long-proxies", "timeout");
-        let first = image.lines().nth(3).unwrap();
-        let second = image.lines().nth(4).unwrap();
+        let first = image.lines().find(|line| line.contains("44 ms")).unwrap();
+        let second = image.lines().find(|line| line.contains("235 ms")).unwrap();
         assert!(first.contains("…") && first.contains("VLESS"));
         let timeout = image.lines().find(|line| line.contains("timeout")).unwrap();
         assert!(timeout.contains("…") && timeout.contains("VMess"));
@@ -572,14 +603,11 @@ fn review_frames() {
             })
             .collect();
         let image = render(&mut app, "many-quotas", "Subscription quotas");
+        // A compact meter preserves every allowance when space is limited.
         for ordinal in 1..=visible_quotas {
-            assert!(
-                image.lines().any(|line| {
-                    line.contains(&format!("{ordinal}.0 GiB")) && line.contains("2030-01-01")
-                }),
-                "{image}"
-            );
+            assert!(image.contains(&format!("{ordinal}.0 GiB")), "{image}");
         }
+        assert_eq!(image.matches("2030-01-01").count(), visible_quotas as usize);
 
         let mut importer = seeded_app();
         submit_fixture_import(&mut importer);
@@ -590,26 +618,30 @@ fn review_frames() {
             "import-complete",
             "Imported 测试 Lab · 7 nodes",
         );
-        assert!(image.contains("→ then Enter to apply"));
+        assert!(image.contains("press Enter to apply"));
         assert!(!image.contains("Importing subscription"));
 
         let mut empty = App::new("/data/boxtui/runtime/config.json".into());
         let image = render(&mut empty, "empty-dashboard", "Stopped");
         assert!(!image.contains(":0"));
-        assert!(image.contains("Mixed port —"));
+        assert!(
+            image
+                .lines()
+                .any(|l| l.contains("Mixed port") && l.contains("—"))
+        );
         empty.page = Page::Proxies;
-        let image = render(&mut empty, "empty-proxies", "1 Dashboard · s Start");
-        assert_eq!(image.matches("1 Dashboard · s Start").count(), 1);
+        let image = render(&mut empty, "empty-proxies", "Kernel stopped");
+        assert_eq!(image.matches("Kernel stopped").count(), 1);
         assert!(!image.lines().last().unwrap().contains("t Test"));
         assert!(!image.lines().last().unwrap().contains("T Group"));
         press(&mut empty, KeyCode::Right);
-        let image = render(&mut empty, "empty-proxies-node-focus", "← Groups");
+        let image = render(&mut empty, "empty-proxies-node-focus", "s Start");
         assert!(!image.lines().last().unwrap().contains("Enter Select"));
         empty.page = Page::Profiles;
-        let image = render(&mut empty, "empty-profiles", "a Import a subscription");
-        assert!(image.contains("A Create a profile"));
+        let image = render(&mut empty, "empty-profiles", "a Add");
+        assert!(image.contains("No profiles"));
         empty.page = Page::Connections;
-        let image = render(&mut empty, "empty-connections", "1 Dashboard · s Start");
+        let image = render(&mut empty, "empty-connections", "Kernel stopped");
         assert!(!image.lines().last().unwrap().contains("Disconnect"));
 
         empty.event(Event::State(app.state));
@@ -619,11 +651,7 @@ fn review_frames() {
             "Clash API is unavailable",
         );
         empty.runtime_event(clash_api::Event::Reset { controller: true });
-        render(
-            &mut empty,
-            "connections-loading",
-            "Waiting for connections…",
-        );
+        render(&mut empty, "connections-loading", "Waiting for connections");
         empty.runtime_event(clash_api::Event::Connections(
             Connections::default(),
             Instant::now(),
@@ -632,13 +660,14 @@ fn review_frames() {
         empty.page = Page::Proxies;
         render(&mut empty, "proxies-loading", "Waiting for strategy");
         empty.runtime_event(clash_api::Event::Groups(Vec::new()));
-        render(&mut empty, "proxies-no-groups", "No strategy groups");
+        let image = render(&mut empty, "proxies-no-groups", "No strategy groups");
+        assert!(!image.contains("▶"));
 
         empty.page = Page::Dashboard;
         empty.event(Event::State(KernelState::Stopped));
         empty.event(Event::Version("1.14.10".into()));
         empty.management.snapshot.has_config = true;
-        render(&mut empty, "dashboard-ready", "s Start sing-box");
+        render(&mut empty, "dashboard-ready", "s Start");
         empty.event(Event::CheckingConfig(true));
         let image = render(&mut empty, "dashboard-checking", "Checking configuration…");
         assert!(
@@ -653,7 +682,7 @@ fn review_frames() {
         let image = render(&mut empty, "dashboard-updating", "Checking for updates…");
         assert!(!image.contains("Checking configuration…"));
         empty.management_event(management::Event::Busy(None));
-        let image = render(&mut empty, "dashboard-update-complete", "s Start sing-box");
+        let image = render(&mut empty, "dashboard-update-complete", "s Start");
         assert!(!image.contains("Checking for updates…"));
 
         let mut busy = seeded_app();
@@ -673,7 +702,10 @@ fn review_frames() {
         };
         let image = render(&mut busy, "busy-attached-check", label);
         let status = image.lines().next().unwrap();
-        for detail in ["PID 1234567", "Attached", "Global", ":65535", "LAN", label] {
+        if width == 120 {
+            assert!(status.contains("PID 1234567") && status.contains("Attached"));
+        }
+        for detail in ["Global", ":65535", "LAN", label] {
             assert!(status.contains(detail), "{status}");
         }
         busy.event(Event::CheckingConfig(false));
@@ -691,4 +723,359 @@ fn review_frames() {
         );
         assert!(!status.contains("Checking"));
     }
+}
+
+#[test]
+fn stopped_pages_keep_global_exits_and_offer_only_applicable_actions() {
+    use crate::core::Command;
+    let mut app = App::new("config.json".into());
+    let mut exit_column = None;
+    for (page, name) in Page::ALL.into_iter().zip([
+        "dashboard",
+        "proxies",
+        "profiles",
+        "rules",
+        "connections",
+        "logs",
+        "settings",
+    ]) {
+        app.page = page;
+        let screen = capture(&mut app, &format!("stopped-{name}"), "○ Stopped", 80, 24);
+        let top = screen.lines().next().unwrap();
+        let bottom = screen.lines().last().unwrap();
+        let exit = top.find("q Quit").unwrap();
+        assert_eq!(*exit_column.get_or_insert(exit), exit);
+        assert!(!bottom.contains("q Quit") && !bottom.contains("Detach"));
+        assert!(bottom.contains("? Help"), "{bottom}");
+        if matches!(
+            page,
+            Page::Proxies | Page::Rules | Page::Connections | Page::Logs
+        ) {
+            assert!(screen.contains("Kernel stopped"), "{name}");
+            assert!(bottom.contains("s Start"));
+            for unavailable in ["Space Pause", "X Close all", "s Sort", "t Test"] {
+                assert!(!bottom.contains(unavailable), "{bottom}");
+            }
+            assert!(matches!(
+                app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+                Action::Send(Command::Start)
+            ));
+        }
+        if page == Page::Profiles {
+            assert!(bottom.contains("a Add"));
+            for unavailable in ["e Edit", "r Refresh", "Space Toggle"] {
+                assert!(!bottom.contains(unavailable), "{bottom}");
+            }
+        }
+    }
+}
+
+#[test]
+fn running_shortcuts_sort_and_settings_accepts_both_numbers() {
+    let mut app = seeded_app();
+    for page in [Page::Proxies, Page::Connections] {
+        app.page = page;
+        assert!(matches!(
+            app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            Action::Continue
+        ));
+        let screen = capture(&mut app, "sort", "Sort:", 80, 24);
+        assert!(!screen.contains("Sort: Default") && !screen.contains("Sort: Kernel"));
+    }
+    for key in ['0', '7'] {
+        app.page = Page::Dashboard;
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.page == Page::Settings);
+    }
+}
+
+#[tokio::test]
+async fn rule_sections_load_local_summaries_without_editing_or_showing_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("templates");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("dns.json"),
+        r#"{"servers":[{"type":"local","tag":"system-resolver"}]}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("inbounds.json"),r#"[{"type":"mixed","tag":"local-in","listen_port":2180,"users":[{"password":"never-display"}]}]"#).unwrap();
+    let mut app = App::new("config.json".into());
+    app.management.snapshot.data_dir = temp.path().display().to_string();
+    app.page = Page::Rules;
+    let mut reader = super::rules::Reader::default();
+    for (label, expected) in [("dns", "system-resolver"), ("inbounds", "local-in")] {
+        assert!(matches!(
+            app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+            Action::Continue
+        ));
+        reader.sync(&mut app);
+        app.management.rules.rows = Some(reader.next().await);
+        let image = capture(&mut app, label, expected, 80, 24);
+        assert!(image.contains("Local template") && !image.contains("never-display"));
+    }
+    assert!(matches!(
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Action::Manage(management::Command::EditTemplate(
+            management::Template::Inbounds
+        ))
+    ));
+    assert!(matches!(
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        Action::Manage(management::Command::EditTemplate(
+            management::Template::Routing
+        ))
+    ));
+}
+
+#[test]
+fn logs_surface_level_and_pause_state_without_losing_stopped_history() {
+    let mut app = seeded_app();
+    app.page = Page::Logs;
+    for level in ["Debug", "Info", "Warn"] {
+        press(&mut app, KeyCode::Char('f'));
+        capture(&mut app, "logs-filter", &format!("Level: {level}"), 80, 24);
+    }
+    press(&mut app, KeyCode::Char(' '));
+    let screen = capture(&mut app, "logs-paused", "PAUSED", 80, 24);
+    assert!(screen.contains("Level: Warn") && screen.contains("Space Resume"));
+    for level in ["Error", "All"] {
+        press(&mut app, KeyCode::Char('f'));
+        capture(&mut app, "logs-filter", &format!("Level: {level}"), 80, 24);
+    }
+    press(&mut app, KeyCode::Char(' '));
+    capture(&mut app, "logs-resumed", "LIVE", 80, 24);
+    app.event(Event::State(KernelState::Stopped));
+    let screen = capture(&mut app, "logs-after-stop", "handshake expired", 80, 24);
+    assert!(!screen.contains("STOPPED") && !screen.contains("Level:"));
+    assert!(screen.contains("s Start") && !screen.contains("Space Pause"));
+}
+
+#[test]
+fn quit_is_explicit_when_running_and_never_leaks_to_the_page() {
+    let mut app = seeded_app();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for help in [false, true] {
+        app.help = help;
+        press(&mut app, KeyCode::Char('q'));
+        let screen = capture(&mut app, "quit", "[s]     Stop kernel & quit", 80, 24);
+        if cfg!(target_os = "linux") {
+            assert!(screen.contains("[Enter] Detach (keep sing-box running)"));
+        }
+        press(&mut app, KeyCode::Char('3'));
+        assert!(app.page == Page::Dashboard);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.menu.is_none() && !app.help);
+    }
+    press(&mut app, KeyCode::Char('q'));
+    assert!(matches!(
+        app.key(key(KeyCode::Char('s'))),
+        Action::Quit(ExitMode::Stop)
+    ));
+    #[cfg(target_os = "linux")]
+    {
+        press(&mut app, KeyCode::Char('q'));
+        assert!(matches!(
+            app.key(key(KeyCode::Enter)),
+            Action::Quit(ExitMode::Detach)
+        ));
+    }
+    app.event(Event::State(KernelState::Stopped));
+    assert!(matches!(
+        app.key(key(KeyCode::Char('q'))),
+        Action::Quit(ExitMode::Detach)
+    ));
+    assert!(app.menu.is_none());
+}
+
+#[test]
+fn global_actions_are_available_from_every_page_and_keep_update_confirmation() {
+    let mut app = seeded_app();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for page in Page::ALL {
+        app.page = page;
+        press(&mut app, KeyCode::Char('?'));
+        capture(
+            &mut app,
+            &format!("help-{}", page as usize),
+            "Actions · updates",
+            80,
+            24,
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char(':'));
+        let image = capture(
+            &mut app,
+            &format!("actions-{}", page as usize),
+            "Check / update kernel",
+            80,
+            24,
+        );
+        for label in [
+            "Run Doctor",
+            "Toggle Privacy Mask",
+            "Validate Config",
+            if cfg!(windows) {
+                "Toggle System Proxy"
+            } else {
+                "Toggle Shell Proxy"
+            },
+        ] {
+            assert!(image.contains(label), "{image}");
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.menu.is_none());
+    }
+    for index in 0..=4 {
+        press(&mut app, KeyCode::Char(':'));
+        for _ in 0..index {
+            press(&mut app, KeyCode::Down);
+        }
+        if index == 0 {
+            press(&mut app, KeyCode::Enter);
+            capture(&mut app, "kernel-menu", "Check for updates", 80, 24);
+            assert!(matches!(
+                app.key(enter),
+                Action::Manage(management::Command::CheckUpdate)
+            ));
+            press(&mut app, KeyCode::Char(':'));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.confirm.is_some());
+            assert!(matches!(
+                app.key(enter),
+                Action::Manage(management::Command::InstallUpdate)
+            ));
+            continue;
+        }
+        let action = app.key(enter);
+        assert!(matches!(
+            (index, action),
+            (1, Action::Manage(management::Command::Diagnose))
+                | (2, Action::Manage(management::Command::TogglePrivacy))
+                | (3, Action::Send(Command::Check))
+                | (4, Action::Manage(management::Command::ToggleSystemProxy))
+        ));
+        if index == 1 {
+            press(&mut app, KeyCode::Esc);
+        }
+    }
+}
+
+#[test]
+fn panes_share_navigation_and_add_follows_focus() {
+    let mut app = seeded_app();
+    for page in [Page::Proxies, Page::Profiles] {
+        app.page = page;
+        for (key, right) in [
+            (KeyCode::Left, false),
+            (KeyCode::Tab, true),
+            (KeyCode::Tab, false),
+            (KeyCode::Right, true),
+            (KeyCode::BackTab, false),
+        ] {
+            press(&mut app, key);
+            assert!(app.page == page);
+            assert_eq!(
+                if page == Page::Proxies {
+                    app.runtime.proxies.focus_nodes
+                } else {
+                    app.management.focus_profiles
+                },
+                right
+            );
+        }
+    }
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    capture(&mut app, "raw-nodes", "Import raw nodes", 80, 24);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char('a'));
+    capture(&mut app, "new-profile", "New profile", 80, 24);
+}
+
+#[test]
+fn user_paths_are_compact_and_keep_the_original_file_targets() {
+    let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) else {
+        return;
+    };
+    let dir = home.join(".local/share/boxtui");
+    let config = dir.join("runtime/config.json");
+    let mut app = seeded_app();
+    app.config_path = config.clone();
+    app.management.snapshot.data_dir = dir.display().to_string();
+    app.management.snapshot.kernel = home.join("bin/sing-box").display().to_string();
+    app.management.snapshot.profiles[0].name = "home".into();
+    for (width, height) in [(80, 24), (120, 36)] {
+        app.page = Page::Dashboard;
+        let image = capture(&mut app, "home-dashboard", "~/", width, height);
+        assert!(image.contains("config.json"));
+        if width == 120 {
+            assert!(image.contains("~/.local/share/boxtui/runtime/config.json"));
+        } else {
+            assert!(image.contains("~/…/runtime/config.json"));
+        }
+        app.page = Page::Profiles;
+        let image = capture(&mut app, "home-profile", "~/", width, height);
+        assert!(image.contains("home.toml"));
+        assert!(!image.contains("Active · managed"));
+        assert!(
+            image
+                .lines()
+                .nth(usize::from(height - 4))
+                .unwrap()
+                .contains("──────")
+        );
+        app.page = Page::Settings;
+        press(&mut app, KeyCode::Home);
+        capture(&mut app, "home-settings", "~/bin/sing-box", width, height);
+        press(&mut app, KeyCode::End);
+        let image = capture(
+            &mut app,
+            "home-data",
+            "~/.local/share/boxtui",
+            width,
+            height,
+        );
+        assert_eq!(image.lines().last().unwrap().trim(), ": Actions · ? Help");
+    }
+    assert_eq!(app.config_path, config);
+    assert_eq!(app.management.snapshot.data_dir, dir.display().to_string());
+    if let Some(parent) = home.parent()
+        && let Some(name) = home.file_name()
+    {
+        let sibling = parent.join(format!("{}-other", name.to_string_lossy()));
+        assert_eq!(
+            super::design::home_path(&sibling),
+            sibling.display().to_string()
+        );
+    }
+}
+
+#[test]
+fn settings_update_still_needs_explicit_confirmation() {
+    let mut app = seeded_app();
+    app.page = Page::Settings;
+    for _ in 0..32 {
+        if app.management.settings_hint() == Some(("Enter", "Update")) {
+            break;
+        }
+        press(&mut app, KeyCode::Down);
+    }
+    let image = capture(&mut app, "settings-update", "Enter Update", 80, 24);
+    assert!(image.contains("1.14.11 available"));
+    assert!(!image.contains("Latest official release"));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.confirm,
+        Some((_, Action::Manage(management::Command::InstallUpdate)))
+    ));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.confirm.is_none());
+    app.event(Event::Version("sing-box version 1.14.11".into()));
+    let image = capture(&mut app, "settings-up-to-date", "Enter Check", 80, 24);
+    assert!(!image.contains("1.14.11 available"));
 }

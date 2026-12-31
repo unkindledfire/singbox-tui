@@ -40,10 +40,10 @@ def eventually(predicate, message, terminal=None, timeout=12):
 
 
 @contextlib.contextmanager
-def terminal(arguments, protected):
+def terminal(arguments, protected, rows=36, cols=140):
     master, slave = pty.openpty()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 140, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         mode = termios.tcgetattr(slave)
         process = subprocess.Popen(
             arguments,
@@ -207,8 +207,10 @@ def verify(app, kernel, root):
     commands = [app, "--data-dir", data, "--sing-box", kernel]
     with contextlib.ExitStack() as stack:
         try:
-            with terminal([*commands, "--config", config], (secret, password)) as session:
+            with terminal([*commands, "--config", config], (secret, password), rows=24, cols=80) as session:
                 session.see(b"Stopped")
+                session.key(b"2")
+                session.see(b"strategy groups")
                 session.key(b"s")
                 state = eventually(
                     lambda: json.loads(state_path.read_text(encoding="utf-8")),
@@ -220,17 +222,22 @@ def verify(app, kernel, root):
                 assert fd is not None, "could not verify the managed process"
                 stack.callback(os.close, fd)
                 stack.callback(cleanup, fd)
-                session.see(f"Running (PID {pid})".encode())
+                session.key(b"1")
+                session.see(b"Running")
                 eventually(lambda: owns_listener(pid, mixed_port, "loopback"), "Missing loopback listener", session)
                 assert api_status(api_port, secret) == 200
-                session.key(b"\x1b[19~")  # F8
+                session.key(b":")
+                session.see(b"Toggle Privacy Mask")
+                session.key(b"jj\r")
                 eventually(
                     lambda: b"privacy_mask = true" in settings.read_bytes(),
-                    "F8 did not persist Privacy Mask",
+                    "Actions did not persist Privacy Mask",
                     session,
                 )
                 session.see(b"Privacy")
-                session.exit(b"q")
+                session.key(b"q")
+                session.see(b"keep sing-box running")
+                session.exit(b"\r")
 
             assert api_status(api_port, secret) == 200, "API did not survive detaching"
             assert json.loads(state_path.read_text())["identity"]["pid"] == pid
@@ -256,14 +263,18 @@ def verify(app, kernel, root):
                     session,
                 )
                 before = (settings.read_bytes(), state_path.read_bytes())
-                session.key(b"\x1bOQ")  # F2
+                session.key(b":")
+                session.see(b"Run Doctor")
+                session.key(b"j\r")
                 session.see(b"Environment diagnostics")
                 session.see(b"Authenticated /version request succeeded")
                 assert (settings.read_bytes(), state_path.read_bytes()) == before
                 session.output.clear()
                 session.key(b"\x1b")
-                session.see(b"[U] Download")
-                session.exit(b"Q")
+                session.see(b"Restart")
+                session.key(b"q")
+                session.see(b"Stop kernel")
+                session.exit(b"s")
 
             observed_exit = select.poll()
             observed_exit.register(fd, select.POLLIN)

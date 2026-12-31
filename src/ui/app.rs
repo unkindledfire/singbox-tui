@@ -62,14 +62,18 @@ pub(super) enum Action {
     ConfirmOwned(String, clash_api::Command),
     CopyLogs(String, bool),
     Manage(management::Command),
+    KernelMaintenance,
+    CheckKernel,
+    UpdateKernel,
     Quit(ExitMode),
 }
 
 #[derive(Clone)]
 pub(super) enum Hit {
     Page(Page),
-    CheckKernelRelease,
-    DownloadKernel,
+    Rules(super::rules::Section),
+    Actions,
+    Help,
     Group(String),
     Node { group: String, node: String },
     Connection(String),
@@ -102,7 +106,6 @@ pub(super) struct Toast {
 pub(super) struct App {
     pub(super) config_path: PathBuf,
     pub(super) state: KernelState,
-    pub(super) version: Option<String>,
     pub(super) memory: Option<u64>,
     pub(super) checking_config: bool,
     pub(super) pending_import_focus: Option<String>,
@@ -113,6 +116,8 @@ pub(super) struct App {
     pub(super) hits: HitMap,
     pub(super) confirm: Option<(Cow<'static, str>, Action)>,
     pub(super) privacy_mask: bool,
+    pub(super) menu: Option<super::menu::Menu>,
+    pub(super) quick_index: usize,
     pub(super) help: bool,
     pub(super) toast: Option<Toast>,
 }
@@ -122,7 +127,6 @@ impl App {
         Self {
             config_path,
             state: KernelState::Stopped,
-            version: None,
             memory: None,
             checking_config: false,
             pending_import_focus: None,
@@ -133,6 +137,8 @@ impl App {
             hits: HitMap::default(),
             confirm: None,
             privacy_mask: false,
+            menu: None,
+            quick_index: 0,
             help: false,
             toast: None,
         }
@@ -177,10 +183,20 @@ impl App {
             if self.page == Page::Profiles
                 && self.management.modal.is_none()
                 && self.confirm.is_none()
+                && self.menu.is_none()
                 && !self.help
             {
                 self.management.select_subscription(name);
             }
+        }
+        // An asynchronous preview or edit result must not sit behind a menu
+        // that can dispatch another form or destructive confirmation.
+        if matches!(
+            event,
+            management::Event::Form { .. } | management::Event::Preview(_)
+        ) && matches!(self.menu, Some(super::menu::Menu::List { .. }))
+        {
+            self.menu = None;
         }
         if let Some((level, text)) = self.management.event(event) {
             self.notify(level, text);
@@ -189,7 +205,9 @@ impl App {
 
     pub(super) fn event(&mut self, event: Event) {
         match event {
-            Event::Version(version) => self.version = Some(display_text(&version)),
+            Event::Version(version) => {
+                self.management.kernel_version = Some(display_text(&version))
+            }
             Event::State(state) => {
                 self.state = state;
                 self.memory = None;
@@ -226,6 +244,9 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
+        if self.menu.is_some() {
+            return;
+        }
         if self.page == Page::Logs && self.logs.searching {
             let remaining = SEARCH_BYTES.saturating_sub(self.logs.query.len());
             let text = display_text(&text[..text.floor_char_boundary(SEARCH_BYTES)]);
@@ -250,6 +271,9 @@ impl App {
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::Continue;
+        }
+        if self.menu.is_some() {
+            return self.menu_key(key);
         }
         if self.pending_import_focus.is_some()
             && self.page == Page::Profiles
@@ -297,7 +321,7 @@ impl App {
         }
         if self.help {
             match key.code {
-                KeyCode::Char('q') => return Action::Quit(ExitMode::Detach),
+                KeyCode::Char('q') => return self.request_quit(),
                 KeyCode::Char('Q') => return Action::Quit(ExitMode::Stop),
                 KeyCode::Esc | KeyCode::Char('?') => self.help = false,
                 _ => (),
@@ -311,9 +335,12 @@ impl App {
             return Action::Continue;
         }
         match key.code {
-            KeyCode::Char('q') => return Action::Quit(ExitMode::Detach),
+            KeyCode::Char('q') => return self.request_quit(),
             KeyCode::Char('Q') => return Action::Quit(ExitMode::Stop),
-            KeyCode::Char('s') if !matches!(self.page, Page::Proxies | Page::Connections) => {
+            KeyCode::Char('s')
+                if matches!(self.state, KernelState::Stopped | KernelState::Failed)
+                    || !matches!(self.page, Page::Proxies | Page::Connections) =>
+            {
                 return Action::Send(Command::Start);
             }
             KeyCode::Char('x') if !matches!(self.page, Page::Connections | Page::Profiles) => {
@@ -332,7 +359,21 @@ impl App {
                     self.page = Page::ALL[ch as usize - '1' as usize];
                 }
             }
-            KeyCode::Char('0') => self.page = Page::Settings,
+            KeyCode::Char('0' | '7') => self.page = Page::Settings,
+            KeyCode::Char(':') if key.kind == KeyEventKind::Press => {
+                self.menu = Some(super::menu::Menu::actions(self))
+            }
+            KeyCode::Char('a')
+                if self.page == Page::Profiles && !self.management.focus_profiles =>
+            {
+                self.menu = Some(super::menu::Menu::add())
+            }
+            KeyCode::Tab | KeyCode::BackTab if self.page == Page::Profiles => {
+                self.management.focus_profiles = !self.management.focus_profiles
+            }
+            KeyCode::Tab | KeyCode::BackTab if self.page == Page::Proxies => {
+                self.runtime.proxies.focus_nodes = !self.runtime.proxies.focus_nodes
+            }
             KeyCode::Tab | KeyCode::Char('l') => self.page = self.page.adjacent(true),
             KeyCode::BackTab | KeyCode::Char('h') => self.page = self.page.adjacent(false),
             KeyCode::Char('?') => self.help = true,
@@ -341,34 +382,42 @@ impl App {
                 return Action::Manage(management::Command::TogglePrivacy);
             }
             KeyCode::Char('C') if self.page == Page::Logs && key.kind == KeyEventKind::Press => {
-                let (text, truncated) = self.logs.clipboard(self.privacy_mask);
-                if text.is_empty() {
-                    self.notify(NoticeLevel::Info, "No matching logs to copy".into());
-                    return Action::Continue;
-                }
-                return Action::CopyLogs(text, truncated);
+                return self.copy_logs();
             }
-            KeyCode::Char('E') if self.page == Page::Logs => {
-                return Action::Manage(management::Command::ExportLogs(
-                    self.logs.export(self.privacy_mask),
-                ));
+            KeyCode::Char('E') if self.page == Page::Logs => return self.export_logs(),
+            code if self.page == Page::Dashboard => {
+                return super::dashboard::quick_key(self, code)
+                    .unwrap_or_else(|| self.manage_key(code));
             }
             code if self.page == Page::Logs => self.logs.key(code),
             code if self.page == Page::Proxies => return self.runtime.proxy_key(code),
             code if self.page == Page::Connections => return self.runtime.connections.key(code),
-            code => {
-                return self.management.key(
-                    self.page,
-                    code,
-                    &mut self.confirm,
-                    self.runtime.rules.len(),
-                );
-            }
+            code => return self.manage_key(code),
         }
         Action::Continue
     }
 
-    fn kernel_update(&mut self, download: bool) -> Action {
+    pub(super) fn manage_key(&mut self, code: KeyCode) -> Action {
+        self.management
+            .key(self.page, code, &mut self.confirm, self.runtime.rules.len())
+    }
+
+    pub(super) fn copy_logs(&mut self) -> Action {
+        let (text, truncated) = self.logs.clipboard(self.privacy_mask);
+        if text.is_empty() {
+            self.notify(NoticeLevel::Info, "No matching logs to copy".into());
+            return Action::Continue;
+        }
+        Action::CopyLogs(text, truncated)
+    }
+
+    pub(super) fn export_logs(&mut self) -> Action {
+        Action::Manage(management::Command::ExportLogs(
+            self.logs.export(self.privacy_mask),
+        ))
+    }
+
+    pub(super) fn kernel_update(&mut self, download: bool) -> Action {
         if self.management.busy.is_some() {
             self.notify(
                 NoticeLevel::Warning,
@@ -389,6 +438,7 @@ impl App {
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Action {
         if self.help
+            || self.menu.is_some()
             || self.confirm.is_some()
             || self.management.modal.is_some()
             || self.searching()
@@ -402,12 +452,22 @@ impl App {
                 {
                     self.pending_import_focus = None;
                     return match hit.clone() {
+                        Hit::Rules(tab) => {
+                            self.management.rules.section = tab;
+                            Action::Continue
+                        }
                         Hit::Page(page) => {
                             self.page = page;
                             Action::Continue
                         }
-                        Hit::CheckKernelRelease => self.kernel_update(false),
-                        Hit::DownloadKernel => self.kernel_update(true),
+                        Hit::Help => {
+                            self.help = true;
+                            Action::Continue
+                        }
+                        Hit::Actions => {
+                            self.menu = Some(super::menu::Menu::actions(self));
+                            Action::Continue
+                        }
                         hit @ (Hit::Subscription(_) | Hit::Profile(_)) => {
                             self.management.click(hit)
                         }
@@ -545,6 +605,16 @@ impl Logs {
                     self.pause_at = Some(self.serial);
                 }
             }
+            KeyCode::Char('f') => {
+                self.level = match self.level {
+                    None => Some("debug"),
+                    Some("debug") => Some("info"),
+                    Some("info") => Some("warning"),
+                    Some("warning") => Some("error"),
+                    _ => None,
+                };
+                self.offset = 0;
+            }
             KeyCode::Char(level @ ('d' | 'i' | 'w' | 'e')) => {
                 let level = match level {
                     'd' => "debug",
@@ -595,6 +665,10 @@ impl Logs {
         self.horizontal = 0;
     }
 
+    pub(super) fn has_output(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     fn max_offset(&self) -> usize {
         self.entries
             .iter()
@@ -615,10 +689,6 @@ impl Logs {
             .min(visible.len().saturating_sub(self.rows.max(1)));
         let end = visible.len() - self.offset;
         visible[end.saturating_sub(self.rows)..end].to_vec()
-    }
-
-    pub(super) fn following(&self) -> bool {
-        self.offset == 0
     }
 
     fn matches(&self, entry: &LogLine) -> bool {
@@ -697,8 +767,8 @@ mod tests {
         let enter = key(KeyCode::Enter);
         let escape = key(KeyCode::Esc);
 
-        app.key(key(KeyCode::Right));
         assert!(matches!(app.key(key(KeyCode::Char('a'))), Action::Continue));
+        assert!(matches!(app.key(enter), Action::Continue));
         assert!(app.management.modal.is_some());
         app.management.paste("   ");
         assert!(matches!(app.key(enter), Action::Continue));
@@ -711,6 +781,7 @@ mod tests {
         );
 
         assert!(matches!(app.key(key(KeyCode::Char('a'))), Action::Continue));
+        assert!(matches!(app.key(enter), Action::Continue));
         app.management.paste("  Team  ");
         assert!(matches!(app.key(enter), Action::Continue));
         app.management.paste("ftp://example.test/list");
@@ -751,7 +822,8 @@ mod tests {
             KeyEvent::new(code, modifiers)
         };
         app.key(key(KeyCode::Char('a')));
-        let name = "qQ10jk?srv";
+        app.key(key(KeyCode::Enter));
+        let name = "qQ10jk?:srv";
         for ch in name.chars() {
             assert!(matches!(app.key(key(KeyCode::Char(ch))), Action::Continue));
         }
