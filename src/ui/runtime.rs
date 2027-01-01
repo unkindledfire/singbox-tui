@@ -180,6 +180,35 @@ impl Runtime {
         self.groups.get(self.proxies.group.index)
     }
 
+    pub(super) fn outbound_chain(&self) -> Option<String> {
+        let mut chain = Vec::new();
+        let mut current = "proxy".to_owned();
+        for _ in 0..self.groups.len().saturating_add(1) {
+            chain.push(current.clone());
+            let Some(group) = self
+                .groups
+                .iter()
+                .find(|group| group.name.eq_ignore_ascii_case(&current))
+            else {
+                break;
+            };
+            if group.current.is_empty()
+                || chain
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&group.current))
+            {
+                break;
+            }
+            current = group.current.clone();
+        }
+        (!chain.is_empty()
+            && self
+                .groups
+                .iter()
+                .any(|group| group.name.eq_ignore_ascii_case("proxy")))
+        .then(|| chain.join(" → "))
+    }
+
     pub(super) fn node(&self) -> Option<&Node> {
         self.node_at(self.proxies.node.index)
     }
@@ -1366,6 +1395,36 @@ mod tests {
             connections,
             ..Connections::default()
         }
+    }
+
+    #[test]
+    fn outbound_chain_follows_top_level_proxy_to_selected_node() {
+        let mut runtime = Runtime::default();
+        runtime.event(Event::Groups(vec![
+            Group {
+                name: "subscription".into(),
+                kind: "Selector".into(),
+                current: "node".into(),
+                nodes: Vec::new(),
+            },
+            Group {
+                name: "proxy".into(),
+                kind: "Selector".into(),
+                current: "auto".into(),
+                nodes: Vec::new(),
+            },
+            Group {
+                name: "auto".into(),
+                kind: "URLTest".into(),
+                current: "node".into(),
+                nodes: Vec::new(),
+            },
+        ]));
+
+        assert_eq!(
+            runtime.outbound_chain().as_deref(),
+            Some("proxy → auto → node")
+        );
     }
 
     #[test]

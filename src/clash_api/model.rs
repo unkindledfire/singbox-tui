@@ -169,7 +169,8 @@ impl ProxiesResponse {
             .map(|(name, proxy)| (name.as_str(), proxy))
             .collect();
 
-        self.proxies
+        let mut groups: Vec<_> = self
+            .proxies
             .iter()
             .filter(|(_, proxy)| {
                 ["selector", "urltest", "fallback"]
@@ -193,7 +194,16 @@ impl ProxiesResponse {
                     })
                     .collect(),
             })
-            .collect()
+            .collect();
+
+        if let Some(index) = groups
+            .iter()
+            .position(|group| group.name.eq_ignore_ascii_case("proxy"))
+        {
+            let proxy = groups.remove(index);
+            groups.insert(0, proxy);
+        }
+        groups
     }
 }
 
@@ -247,6 +257,26 @@ fn string_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_proxy_group_is_listed_first() {
+        let data = r#"{"proxies":{
+            "subscription": {"type":"Selector","now":"node","all":["node"]},
+            "proxy": {"type":"Selector","now":"subscription","all":["subscription"]},
+            "node": {"type":"VLESS","history":null}
+        }}"#;
+
+        let groups = serde_json::from_str::<ProxiesResponse>(data)
+            .unwrap()
+            .into_groups();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect::<Vec<_>>(),
+            ["proxy", "subscription"]
+        );
+    }
 
     #[test]
     fn proxies_keep_group_and_member_order_and_use_latest_history() {

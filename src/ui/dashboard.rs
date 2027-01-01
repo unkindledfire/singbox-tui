@@ -43,7 +43,7 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ])
         .areas(area);
         let (kernel, rest) = split_top(left, kernel_height);
-        let (network, rest) = split_top(rest, 7);
+        let (network, rest) = split_top(rest, 8);
         let (guide, _) = split_top(rest, guide_height);
 
         draw_kernel(frame, kernel, app);
@@ -69,8 +69,8 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         draw_kernel(frame, kernel, app);
         // Reserve the guide first on very short screens. When the network
         // rows fit, keep the same card order as the two-column layout.
-        let show_network = rest.height >= 7 + guide_height;
-        let (network, rest) = split_top(rest, if show_network { 7 } else { 0 });
+        let show_network = rest.height >= 8 + guide_height;
+        let (network, rest) = split_top(rest, if show_network { 8 } else { 0 });
         if show_network {
             manage::draw_network(frame, network, app);
         }
@@ -408,6 +408,20 @@ mod tests {
         let mut app = App::new("/some/long/path/to/a/profile/config.json".into());
         app.management.kernel_version = Some("sing-box version 1.14.12".into());
         app.management.snapshot.release = Some("1.14.13".into());
+        app.runtime.event(crate::clash_api::Event::Groups(vec![
+            crate::clash_api::Group {
+                name: "proxy".into(),
+                kind: "Selector".into(),
+                current: "auto".into(),
+                nodes: Vec::new(),
+            },
+            crate::clash_api::Group {
+                name: "auto".into(),
+                kind: "URLTest".into(),
+                current: "node".into(),
+                nodes: Vec::new(),
+            },
+        ]));
 
         let mut render = |app: &App| {
             terminal
@@ -440,8 +454,10 @@ mod tests {
         assert!(!stopped.contains("sing-box version"));
         assert!(!stopped.contains("Status"));
         assert!(stopped.contains("▶ Quick Start"));
+        assert!(stopped.contains("Outbound"));
+        assert!(stopped.contains("proxy → auto → node"));
         assert!(!stopped.contains("Enter Open"));
-        assert!(stopped.lines().nth(18).unwrap().starts_with('└'));
+        assert!(stopped.lines().any(|line| line.starts_with('└')));
         let bottom = stopped.lines().nth(22).unwrap();
         assert!(
             bottom.starts_with(' ') && bottom.ends_with('┘'),

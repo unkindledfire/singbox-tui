@@ -1,2 +1,5 @@
 docs/
 /target/
+sessions/
+.gitignore
+.serena/

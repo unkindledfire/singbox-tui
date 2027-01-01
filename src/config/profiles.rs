@@ -32,9 +32,24 @@ impl Template {
             Self::Routing => json!({
                 "rules": [{"clash_mode":"Direct","action":"route","outbound":"direct"},
                           {"clash_mode":"Global","action":"route","outbound":"proxy"}],
+                "default_domain_resolver": "local",
                 "final": "proxy"
             }),
-            Self::Dns => json!({"servers":[{"type":"local","tag":"local"}],"final":"local"}),
+            Self::Dns => json!({
+                "servers": [
+                    {"type":"local","tag":"local"},
+                    {
+                        "type":"https",
+                        "tag":"remote",
+                        "server":"8.8.8.8",
+                        "server_port":443,
+                        "path":"/dns-query",
+                        "tls":{"enabled":true,"server_name":"dns.google"},
+                        "detour":"proxy"
+                    }
+                ],
+                "final":"remote"
+            }),
             Self::Inbounds => json!([]),
         }
     }
@@ -286,6 +301,8 @@ fn compile(
     mut templates: Templates,
     mut nodes: Vec<Value>,
 ) -> Result<Value> {
+    templates.dns = upgrade_dns_template(templates.dns);
+
     let inbounds = templates
         .inbounds
         .as_array_mut()
@@ -313,6 +330,14 @@ fn compile(
         .route
         .as_object_mut()
         .context("route.json must be an object")?;
+    if templates.dns["final"] == "remote"
+        && templates.dns["servers"]
+            .as_array()
+            .is_some_and(|servers| servers.iter().any(|server| server["tag"] == "local"))
+        && route.get("default_domain_resolver").is_none()
+    {
+        route.insert("default_domain_resolver".into(), json!("local"));
+    }
     if preferences.tun && preferences.tun_auto_route {
         route.insert("auto_detect_interface".into(), json!(true));
     }
@@ -350,11 +375,31 @@ fn strategy(profile: &Profile, preferences: &Preferences, nodes: &[Value]) -> Re
         );
         names.push(name);
     }
+    let auto_names: Vec<_> = nodes
+        .iter()
+        .zip(&names)
+        .filter_map(|(node, name)| {
+            (!matches!(
+                node["type"].as_str(),
+                Some(
+                    "direct"
+                        | "block"
+                        | "dns"
+                        | "selector"
+                        | "urltest"
+                        | "group"
+                        | "fallback"
+                        | "loadbalance"
+                )
+            ))
+            .then_some(*name)
+        })
+        .collect();
     let mut all = vec![json!({"type":"direct","tag":"direct"})];
     let mut choices = Vec::new();
-    if profile.urltest && !names.is_empty() {
+    if profile.urltest && !auto_names.is_empty() {
         all.push(json!({
-            "type":"urltest","tag":"auto","outbounds":names,
+            "type":"urltest","tag":"auto","outbounds":auto_names,
             "url":profile.test_url.as_ref().unwrap_or(&preferences.delay_url),
             "interval":profile.test_interval.as_deref().unwrap_or("3m")
         }));
@@ -380,6 +425,15 @@ fn strategy(profile: &Profile, preferences: &Preferences, nodes: &[Value]) -> Re
     choices.push("direct");
     all.push(json!({"type":"selector","tag":"proxy","outbounds":choices}));
     Ok(all)
+}
+
+fn upgrade_dns_template(dns: Value) -> Value {
+    let legacy = json!({"servers":[{"type":"local","tag":"local"}],"final":"local"});
+    if dns == legacy {
+        Template::Dns.default_value()
+    } else {
+        dns
+    }
 }
 
 fn inject_api(config: &mut Value, preferences: &Preferences) -> Result<()> {
@@ -865,12 +919,98 @@ mod tests {
         assert_eq!(data["inbounds"][0]["listen"], "0.0.0.0");
         assert_eq!(data["inbounds"][1]["address"][0], "172.19.0.1/30");
         assert_eq!(data["dns"]["servers"][0]["type"], "local");
+        assert_eq!(data["dns"]["servers"][1]["type"], "https");
+        assert_eq!(data["dns"]["final"], "remote");
+        assert_eq!(data["route"]["default_domain_resolver"], "local");
         assert_eq!(data["route"]["rules"][0]["action"], "reject");
         assert_eq!(data["route"]["auto_detect_interface"], true);
+        let proxy = data["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["tag"] == "proxy")
+            .unwrap();
+        assert_eq!(proxy["outbounds"], json!(["Area", "node", "direct"]));
+    }
+
+    #[test]
+    fn urltest_excludes_strategy_groups_and_non_proxy_outbounds() {
+        let profile = Profile {
+            urltest: true,
+            ..Profile::default()
+        };
+        let nodes = vec![
+            json!({"type":"vless","tag":"node-vless"}),
+            json!({"type":"selector","tag":"subscription-group","outbounds":["node-vless"]}),
+            json!({"type":"urltest","tag":"subscription-auto","outbounds":["node-vless"]}),
+            json!({"type":"direct","tag":"local-direct"}),
+            json!({"type":"block","tag":"blocked"}),
+            json!({"type":"dns","tag":"dns-out"}),
+        ];
+
+        let outbounds = strategy(&profile, &Preferences::default(), &nodes).unwrap();
+        let auto = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == "auto")
+            .unwrap();
+        assert_eq!(auto["outbounds"], json!(["node-vless"]));
+
+        let proxy = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == "proxy")
+            .unwrap();
         assert_eq!(
-            data["outbounds"][4]["outbounds"],
-            json!(["auto", "Area", "node", "direct"])
+            proxy["outbounds"],
+            json!([
+                "auto",
+                "node-vless",
+                "subscription-group",
+                "subscription-auto",
+                "local-direct",
+                "blocked",
+                "dns-out",
+                "direct"
+            ])
         );
+    }
+
+    #[test]
+    fn legacy_dns_template_upgrades_to_encrypted_default() {
+        let mut templates = templates();
+        templates.dns = json!({
+            "servers":[{"type":"local","tag":"local"}],
+            "final":"local"
+        });
+
+        let data = compile(
+            &Preferences::default(),
+            &Profile::default(),
+            templates,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(data["dns"]["final"], "remote");
+        assert_eq!(data["dns"]["servers"][1]["server"], "8.8.8.8");
+        assert_eq!(data["dns"]["servers"][1]["detour"], "proxy");
+    }
+
+    #[test]
+    fn custom_dns_template_is_preserved() {
+        let mut templates = templates();
+        templates.dns = json!({
+            "servers":[{"type":"local","tag":"office-dns"}],
+            "final":"office-dns"
+        });
+
+        let data = compile(
+            &Preferences::default(),
+            &Profile::default(),
+            templates,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(data["dns"]["final"], "office-dns");
+        assert_eq!(data["dns"]["servers"].as_array().unwrap().len(), 1);
     }
 
     #[test]

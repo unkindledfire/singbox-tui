@@ -1125,6 +1125,25 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         data.mixed_port.to_string()
     };
+    let outbound = app.runtime.outbound_chain().map_or_else(
+        || "—".into(),
+        |chain| {
+            let plain = display_text(&chain);
+            if app.privacy_mask {
+                privacy::mask(&plain)
+            } else {
+                plain
+            }
+        },
+    );
+    let outbound_color = if outbound
+        .split(" → ")
+        .any(|part| part.eq_ignore_ascii_case("auto"))
+    {
+        Theme::WARN
+    } else {
+        Theme::TEXT
+    };
     let inner = panel(frame, area, " Network ");
     let label_width = (inner.width / 2).min(15);
     let proxy_label = if cfg!(windows) {
@@ -1135,6 +1154,7 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let proxy = Line::from(toggle(data.system_proxy));
     let rows = [
         ("Mode", Line::raw(mode)),
+        ("Outbound", Line::styled(outbound, outbound_color)),
         ("Mixed port", Line::raw(port)),
         ("LAN", Line::from(toggle(data.lan))),
         ("TUN", Line::from(toggle(data.tun))),
