@@ -47,12 +47,27 @@ mod encoded_bytes {
     }
 }
 
-pub(super) fn management_paths(settings: &Settings) -> [PathBuf; 3] {
+pub(super) fn management_paths(settings: &Settings) -> [PathBuf; 4] {
     [
         settings.settings_path.clone(),
         settings.data_dir.join("profiles/.active.toml"),
         settings.runtime_dir.join(RAW_OVERLAY_BASE),
+        settings.data_dir.join("subscriptions.json"),
     ]
+}
+
+// Only a direct child of the same directory as the managed selection
+// may be journaled as a profile. Apply this check again on crash recovery.
+fn management_file(path: &Path, allowed: &[PathBuf]) -> bool {
+    allowed.iter().any(|file| file == path)
+        || allowed.get(1).is_some_and(|selection| {
+            path.parent() == selection.parent()
+                && path.extension().is_some_and(|ext| ext == "toml")
+                && path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(crate::config::profiles::valid_name)
+        })
 }
 
 pub(super) fn validate_management_updates(
@@ -61,7 +76,7 @@ pub(super) fn validate_management_updates(
 ) -> Result<()> {
     for update in updates {
         ensure!(
-            allowed.contains(&update.path),
+            management_file(&update.path, allowed),
             "invalid configuration metadata path"
         );
     }
@@ -259,7 +274,7 @@ impl Journal {
                     local_name,
                     Some(CURRENT | CURRENT_CWD | BACKUP | BACKUP_CWD | BACKUP_STATE)
                 );
-            let management_file = management_paths.contains(path);
+            let management_file = management_file(path, &management_paths);
             let reload_file = journal.in_place && journal.snapshot.as_ref() == Some(path);
             ensure!(
                 runtime_file || management_file || reload_file,
@@ -320,6 +335,33 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_transaction_restricts_store_and_profile_paths() {
+        let paths = [
+            "settings.toml",
+            "data/profiles/.active.toml",
+            "runtime/base.json",
+            "data/subscriptions.json",
+        ]
+        .map(PathBuf::from);
+        for path in [
+            "data/subscriptions.json",
+            "data/profiles/Default.toml",
+            "data/profiles/Quick Import 2.toml",
+        ] {
+            assert!(management_file(Path::new(path), &paths));
+        }
+        for path in [
+            "subscriptions.json",
+            "data/profiles/.other.toml",
+            "data/profiles/../escape.toml",
+            "data/profiles/Default.json",
+            "outside/other.toml",
+        ] {
+            assert!(!management_file(Path::new(path), &paths));
+        }
+    }
 
     #[tokio::test]
     async fn recovery_restores_the_native_overlay_base() -> Result<()> {

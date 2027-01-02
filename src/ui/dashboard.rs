@@ -21,6 +21,12 @@ use super::{
 
 pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let running = matches!(app.state, KernelState::Running { .. });
+    if app.read_only() {
+        draw_service(frame, area, app);
+        return;
+    }
+    let (access, area) = split_top(area, 1);
+    draw_access(frame, access, app);
     let snapshot = &app.management.snapshot;
     let quota_count = snapshot
         .subscriptions
@@ -82,6 +88,73 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
             manage::draw_overview(frame, quotas, snapshot);
         }
     }
+}
+
+fn draw_service(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    use crate::core::ownership::{EXTERNAL_UNIT, RuntimeOwnership};
+    let inner = panel(frame, area, " Access · Read-only ");
+    let active = matches!(app.flow.owner, RuntimeOwnership::ExternalService { .. });
+    let mut lines = vec![
+        Line::styled(app.flow.owner.label(), Theme::WARN),
+        Line::raw(if active {
+            "systemd owns this kernel. Exiting only closes the UI."
+        } else {
+            "Cannot establish exclusive control. Check ownership before making changes."
+        }),
+        Line::raw(""),
+        Line::raw(format!("systemctl status {EXTERNAL_UNIT}")),
+        Line::raw(format!("journalctl -u {EXTERNAL_UNIT} -f")),
+    ];
+    if active {
+        lines.push(Line::raw(format!("sudo systemctl restart {EXTERNAL_UNIT}")));
+    }
+    lines.push(Line::styled("F2 Doctor   q Exit TUI", Theme::key()));
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_access(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let data = &app.management.snapshot;
+    let mut line = Line::from(Span::styled(" Access  ", Theme::key()));
+    if let KernelState::Running { attached, .. } = app.state {
+        line.push_span(Span::styled(
+            if attached { "Attached  " } else { "Managed  " },
+            Theme::OK,
+        ));
+        if app.flow.tun {
+            line.push_span(Span::styled("TUN  ", Theme::OK));
+        }
+        if let Some((bind, _)) = app.flow.mixed {
+            line.push_span(Span::raw(if app.privacy_mask {
+                "Mixed [hidden]".into()
+            } else {
+                format!("Mixed {bind}")
+            }));
+            if !app.privacy_mask {
+                line.push_span(Span::styled("  [c] Copy shell command", Theme::key()));
+            }
+        } else if !app.flow.tun {
+            line.push_span(Span::styled("Mixed unverified · F2 Doctor", Theme::WARN));
+        }
+    } else if data.quick_pending {
+        line.push_span(Span::styled("Import paused · Enter Resume", Theme::WARN));
+    } else if matches!(app.state, KernelState::Starting) {
+        line.push_span("Starting · Checking listeners…");
+    } else if !data.kernel_available && app.management.kernel_version.is_none() {
+        line.push_span(Span::styled(
+            "Kernel missing · [U] Install stable · [i] Quick Import",
+            Theme::WARN,
+        ));
+    } else {
+        line.push_span(if data.has_config {
+            "Stopped · [s] Start   [i] Quick Import"
+        } else {
+            "Not ready · [i] Quick Import"
+        });
+    }
+    frame.render_widget(line, area);
 }
 
 fn split_top(area: Rect, height: u16) -> (Rect, Rect) {
@@ -207,59 +280,56 @@ fn draw_traffic(frame: &mut Frame<'_>, area: Rect, app: &App, running: bool) {
 
 #[derive(Clone, Copy)]
 enum QuickStep {
-    AddSubscription,
-    CreateProfile,
-    ApplyProfile,
+    Import,
+    Resume,
+    Install,
+    Advanced,
     StartKernel,
 }
 
 impl QuickStep {
     fn for_app(app: &App) -> Vec<Self> {
         let data = &app.management.snapshot;
-        let managed = data
-            .profiles
-            .iter()
-            .any(|profile| profile.active && !profile.raw);
-        let add_subscription =
-            data.subscriptions.is_empty() && data.local_nodes == 0 && (!data.has_config || managed);
-        let mut steps = Vec::new();
-        if add_subscription {
-            steps.push(Self::AddSubscription);
+        if app.read_only() {
+            return Vec::new();
+        }
+        if data.quick_pending {
+            return vec![Self::Resume, Self::Advanced];
+        }
+        let managed = data.profiles.iter().any(|p| p.active && !p.raw);
+        let empty = data.subscriptions.is_empty() && data.local_nodes == 0;
+        if empty && (!data.has_config || managed) {
+            let mut steps = vec![Self::Import];
+            if !data.kernel_available && app.management.kernel_version.is_none() {
+                steps.push(Self::Install);
+            }
+            steps.push(Self::Advanced);
+            return steps;
         }
         if !data.has_config {
-            if data.profiles.is_empty() {
-                steps.push(Self::CreateProfile);
-            }
-            steps.push(Self::ApplyProfile);
+            return vec![Self::Advanced, Self::Import];
         }
-        if !steps.is_empty() && matches!(app.state, KernelState::Stopped | KernelState::Failed) {
-            steps.push(Self::StartKernel);
+        if matches!(app.state, KernelState::Stopped | KernelState::Failed) {
+            return vec![Self::StartKernel];
         }
-        steps
+        Vec::new()
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::AddSubscription => "Add a subscription",
-            Self::CreateProfile => "Create a profile",
-            Self::ApplyProfile => "Apply a profile",
+            Self::Import => "Quick Import · Enter",
+            Self::Resume => "Resume import",
+            Self::Install => "Install stable sing-box",
+            Self::Advanced => "Manage profiles · 3",
             Self::StartKernel => "Start sing-box",
         }
     }
 
     fn execute(self, app: &mut App) -> Action {
         match self {
-            Self::AddSubscription => {
-                app.page = Page::Profiles;
-                app.management.focus_profiles = false;
-                app.management.add_subscription()
-            }
-            Self::CreateProfile => {
-                app.page = Page::Profiles;
-                app.management.focus_profiles = true;
-                app.management.new_profile()
-            }
-            Self::ApplyProfile => {
+            Self::Import | Self::Resume => app.quick_import(),
+            Self::Install => app.kernel_update(true),
+            Self::Advanced => {
                 app.page = Page::Profiles;
                 app.management.focus_profiles = true;
                 Action::Continue
@@ -267,10 +337,6 @@ impl QuickStep {
             Self::StartKernel => Action::Send(Command::Start),
         }
     }
-}
-
-pub(super) fn has_quick_start(app: &App) -> bool {
-    !QuickStep::for_app(app).is_empty()
 }
 
 pub(super) fn quick_key(app: &mut App, code: KeyCode) -> Option<Action> {
@@ -347,59 +413,20 @@ mod tests {
     }
 
     #[test]
-    fn quick_start_routes_selection_without_applying_a_profile() {
+    fn quick_start_opens_guide_without_applying_a_profile() {
         let mut app = App::new("config.json".into());
         assert!(matches!(
             quick_key(&mut app, KeyCode::Enter),
             Some(Action::Continue)
         ));
-        assert!(app.page == Page::Profiles && !app.management.focus_profiles);
-        assert!(matches!(
-            app.management.modal,
-            Some(manage::Modal::AddSubscription(_))
-        ));
-
-        app.page = Page::Dashboard;
-        app.management.modal = None;
-        assert!(matches!(
-            quick_key(&mut app, KeyCode::Down),
-            Some(Action::Continue)
-        ));
+        assert!(app.page == Page::Dashboard && app.flow_active());
+        app.flow = Default::default();
+        app.quick_index = 2;
         assert!(matches!(
             quick_key(&mut app, KeyCode::Enter),
             Some(Action::Continue)
         ));
         assert!(app.page == Page::Profiles && app.management.focus_profiles);
-        assert!(matches!(
-            app.management.modal,
-            Some(manage::Modal::Form {
-                kind: manage::FormKind::Profile,
-                ..
-            })
-        ));
-
-        app.page = Page::Dashboard;
-        app.management.modal = None;
-        assert!(matches!(
-            quick_key(&mut app, KeyCode::Down),
-            Some(Action::Continue)
-        ));
-        assert!(matches!(
-            quick_key(&mut app, KeyCode::Enter),
-            Some(Action::Continue)
-        ));
-        assert!(app.page == Page::Profiles && app.management.focus_profiles);
-        assert!(app.management.modal.is_none());
-
-        app.page = Page::Dashboard;
-        assert!(matches!(
-            quick_key(&mut app, KeyCode::Down),
-            Some(Action::Continue)
-        ));
-        assert!(matches!(
-            quick_key(&mut app, KeyCode::Enter),
-            Some(Action::Send(Command::Start))
-        ));
     }
 
     #[test]
@@ -443,10 +470,8 @@ mod tests {
             "Kernel stopped",
             "s Start",
             "Quick Start",
-            "1. Add a subscription",
-            "2. Create a profile",
-            "3. Apply a profile",
-            "4. Start sing-box",
+            "1. Quick Import",
+            "2. Manage profiles",
             "→ 1.14.13",
         ] {
             assert!(stopped.contains(text), "{stopped}");

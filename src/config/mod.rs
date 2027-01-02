@@ -39,6 +39,21 @@ pub struct Cli {
 pub enum CliCommand {
     /// 只读检查内核、TUN、监听端口及系统环境
     Doctor,
+    /// 升级 boxtui 管理工具
+    Upgrade {
+        /// 只检查最新版，不安装
+        #[arg(long)]
+        check: bool,
+    },
+    /// 卸载 boxtui，默认保留配置及订阅数据
+    Uninstall {
+        /// 二次确认后清理程序的默认配置及数据目录
+        #[arg(long)]
+        purge: bool,
+        /// 只列出计划，不停止进程、不修改文件
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Debug)]

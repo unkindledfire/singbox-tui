@@ -12,6 +12,7 @@ use crossterm::event::{
 use ratatui::layout::{Position, Rect};
 
 use super::{
+    actions::{self, Id},
     manage::Management,
     runtime::{Runtime, fuzzy_match, normalized_level},
 };
@@ -61,6 +62,7 @@ pub(super) enum Action {
     Confirm(&'static str, clash_api::Command),
     ConfirmOwned(String, clash_api::Command),
     CopyLogs(String, bool),
+    CopyProxy(String),
     Manage(management::Command),
     KernelMaintenance,
     CheckKernel,
@@ -108,6 +110,8 @@ pub(super) struct App {
     pub(super) state: KernelState,
     pub(super) memory: Option<u64>,
     pub(super) checking_config: bool,
+    pub(super) detach_available: bool,
+    pub(super) flow: super::onboarding::Flow,
     pub(super) pending_import_focus: Option<String>,
     pub(super) page: Page,
     pub(super) logs: Logs,
@@ -119,6 +123,7 @@ pub(super) struct App {
     pub(super) menu: Option<super::menu::Menu>,
     pub(super) quick_index: usize,
     pub(super) help: bool,
+    pub(super) help_scroll: u16,
     pub(super) toast: Option<Toast>,
 }
 
@@ -129,6 +134,8 @@ impl App {
             state: KernelState::Stopped,
             memory: None,
             checking_config: false,
+            detach_available: false,
+            flow: Default::default(),
             pending_import_focus: None,
             page: Page::Dashboard,
             logs: Logs::default(),
@@ -140,6 +147,7 @@ impl App {
             menu: None,
             quick_index: 0,
             help: false,
+            help_scroll: 0,
             toast: None,
         }
     }
@@ -210,8 +218,15 @@ impl App {
             }
             Event::State(state) => {
                 self.state = state;
+                self.flow.set_access(None, false);
+                if !matches!(state, KernelState::Running { .. }) {
+                    self.detach_available = false;
+                }
                 self.memory = None;
             }
+            Event::DetachAvailable(available) => self.detach_available = available,
+            Event::Access { mixed, tun } => self.flow.set_access(mixed, tun),
+            Event::Failure(error) => self.report_failure(error),
             Event::Memory(bytes) => self.memory = bytes,
             Event::CheckingConfig(checking) => self.checking_config = checking,
             Event::Log(stream, text) => self.logs.push(stream, &text),
@@ -244,7 +259,14 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if self.menu.is_some() {
+        if self.flow_paste(text) {
+            return;
+        }
+        if self.confirm.is_some() || self.help {
+            return;
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.paste(text);
             return;
         }
         if self.page == Page::Logs && self.logs.searching {
@@ -259,7 +281,7 @@ impl App {
         }
     }
 
-    fn searching(&self) -> bool {
+    pub(super) fn searching(&self) -> bool {
         match self.page {
             Page::Logs => self.logs.searching,
             Page::Proxies => self.runtime.proxies.search.active,
@@ -268,131 +290,180 @@ impl App {
         }
     }
 
+    pub(super) fn explicit_confirm(&self) -> bool {
+        matches!(
+            self.confirm.as_ref().map(|(_, action)| action),
+            Some(
+                Action::Send(Command::Stop | Command::Restart)
+                    | Action::Runtime(
+                        clash_api::Command::Disconnect(_) | clash_api::Command::DisconnectMany(_)
+                    )
+                    | Action::Manage(
+                        management::Command::RemoveSubscription(_)
+                            | management::Command::RemoveProfile(_)
+                            | management::Command::Rollback
+                    )
+            )
+        )
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
+            return Action::Continue;
+        }
+        if let Some(action) = self.flow_key(key) {
+            return action;
+        }
+        let interrupt =
+            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        let key = if interrupt
+            && (self.confirm.is_some()
+                || self.menu.is_some()
+                || self.management.modal.is_some()
+                || self.searching()
+                || self.help)
+        {
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, key.kind)
+        } else {
+            key
+        };
+        let press = key.kind == KeyEventKind::Press;
+        let unmodified = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if self.confirm.is_some() {
+            if !unmodified || !press {
+                return Action::Continue;
+            }
+            let explicit = self.explicit_confirm();
+            if matches!(key.code, KeyCode::Char('y' | 'Y'))
+                || (!explicit && key.code == KeyCode::Enter)
+            {
+                return self
+                    .confirm
+                    .take()
+                    .map_or(Action::Continue, |(_, action)| action);
+            }
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'N'))
+                || (explicit && key.code == KeyCode::Enter)
+            {
+                self.confirm = None;
+            }
             return Action::Continue;
         }
         if self.menu.is_some() {
             return self.menu_key(key);
         }
-        if self.pending_import_focus.is_some()
-            && self.page == Page::Profiles
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            // A new interaction takes precedence over an eventual import result.
-            self.pending_import_focus = None;
-        }
-        if key.code == KeyCode::Char('c')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && !self.management.input_modal_open()
-            && !self.searching()
-            && self.confirm.is_none()
-        {
-            return Action::Quit(ExitMode::Stop);
-        }
         if let Some(action) = self.management.modal_key(key) {
             return action;
         }
-        if self.confirm.is_some() {
-            if key.kind == KeyEventKind::Press
-                && matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter)
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && let Some((_, action)) = self.confirm.take()
-            {
-                return action;
-            }
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'N')) {
-                self.confirm = None;
+        if self.searching() {
+            if unmodified {
+                match self.page {
+                    Page::Logs => self.logs.search_key(key),
+                    Page::Proxies => self.runtime.proxy_search_key(key),
+                    Page::Connections => self.runtime.connections.search_key(key),
+                    _ => (),
+                }
             }
             return Action::Continue;
         }
-        if self.searching() {
-            match self.page {
-                Page::Logs => self.logs.search_key(key),
-                Page::Proxies => self.runtime.proxy_search_key(key),
-                Page::Connections => self.runtime.connections.search_key(key),
-                _ => (),
-            }
+        if interrupt && !unmodified && press {
+            return self.request_quit();
+        }
+        if !unmodified {
             return Action::Continue;
         }
         if self.help {
             match key.code {
-                KeyCode::Char('q') => return self.request_quit(),
-                KeyCode::Char('Q') => return Action::Quit(ExitMode::Stop),
-                KeyCode::Esc | KeyCode::Char('?') => self.help = false,
+                KeyCode::Char('q' | 'Q') if press => return self.request_quit(),
+                KeyCode::Esc | KeyCode::Char('?') if press => self.help = false,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.help_scroll = self.help_scroll.saturating_add(1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1)
+                }
+                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::Home | KeyCode::Char('g') => self.help_scroll = 0,
+                KeyCode::End | KeyCode::Char('G') => self.help_scroll = u16::MAX,
                 _ => (),
             }
             return Action::Continue;
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return Action::Continue;
+        if self.pending_import_focus.is_some() && self.page == Page::Profiles {
+            // A new interaction takes precedence over an eventual import result.
+            self.pending_import_focus = None;
+        }
+        if let Some(id) = actions::for_key(self, key.code) {
+            return if press {
+                id.dispatch(self)
+            } else {
+                Action::Continue
+            };
         }
         match key.code {
-            KeyCode::Char('q') => return self.request_quit(),
-            KeyCode::Char('Q') => return Action::Quit(ExitMode::Stop),
-            KeyCode::Char('s')
-                if matches!(self.state, KernelState::Stopped | KernelState::Failed)
-                    || !matches!(self.page, Page::Proxies | Page::Connections) =>
-            {
-                return Action::Send(Command::Start);
+            KeyCode::Char(ch @ '1'..='7') => self.page = Page::ALL[(ch as u8 - b'1') as usize],
+            KeyCode::Char('0') if press => {
+                self.notify(NoticeLevel::Info, "Settings moved to 7.".into())
             }
-            KeyCode::Char('x') if !matches!(self.page, Page::Connections | Page::Profiles) => {
-                return Action::Send(Command::Stop);
-            }
-            KeyCode::Char('r') if self.page != Page::Profiles => {
-                return Action::Send(Command::Restart);
-            }
-            KeyCode::Char('v') => return Action::Send(Command::Check),
-            KeyCode::Char('u' | 'U') if matches!(self.page, Page::Dashboard | Page::Settings) => {
-                return self.kernel_update(key.code == KeyCode::Char('U'));
-            }
-            KeyCode::Char('m') if self.page == Page::Dashboard => return self.runtime.next_mode(),
-            KeyCode::Char('1'..='6') => {
-                if let KeyCode::Char(ch) = key.code {
-                    self.page = Page::ALL[ch as usize - '1' as usize];
-                }
-            }
-            KeyCode::Char('0' | '7') => self.page = Page::Settings,
-            KeyCode::Char(':') if key.kind == KeyEventKind::Press => {
-                self.menu = Some(super::menu::Menu::actions(self))
-            }
-            KeyCode::Char('a')
-                if self.page == Page::Profiles && !self.management.focus_profiles =>
-            {
-                self.menu = Some(super::menu::Menu::add())
-            }
+            KeyCode::Char('[') => self.page = self.page.adjacent(false),
+            KeyCode::Char(']') => self.page = self.page.adjacent(true),
+            KeyCode::Char(':') if press => self.menu = Some(super::menu::Menu::actions()),
             KeyCode::Tab | KeyCode::BackTab if self.page == Page::Profiles => {
-                self.management.focus_profiles = !self.management.focus_profiles
+                self.management.focus_profiles = !self.management.focus_profiles;
             }
             KeyCode::Tab | KeyCode::BackTab if self.page == Page::Proxies => {
-                self.runtime.proxies.focus_nodes = !self.runtime.proxies.focus_nodes
+                self.runtime.proxies.focus_nodes = !self.runtime.proxies.focus_nodes;
             }
-            KeyCode::Tab | KeyCode::Char('l') => self.page = self.page.adjacent(true),
-            KeyCode::BackTab | KeyCode::Char('h') => self.page = self.page.adjacent(false),
-            KeyCode::Char('?') => self.help = true,
-            KeyCode::F(2) if key.kind == KeyEventKind::Press => return self.management.diagnose(),
-            KeyCode::F(8) if key.kind == KeyEventKind::Press => {
-                return Action::Manage(management::Command::TogglePrivacy);
+            KeyCode::Char('?') if press => {
+                self.help_scroll = 0;
+                self.help = true;
             }
-            KeyCode::Char('C') if self.page == Page::Logs && key.kind == KeyEventKind::Press => {
-                return self.copy_logs();
+            code => {
+                let code = match (self.page, code) {
+                    (
+                        Page::Dashboard | Page::Connections | Page::Settings,
+                        KeyCode::Char('h' | 'l'),
+                    ) => {
+                        if press {
+                            self.notify(NoticeLevel::Info, "Use [ and ] to switch pages.".into());
+                        }
+                        return Action::Continue;
+                    }
+                    (_, KeyCode::Char('h')) => KeyCode::Left,
+                    (_, KeyCode::Char('l')) => KeyCode::Right,
+                    _ => code,
+                };
+                return match self.page {
+                    Page::Dashboard => {
+                        if !press && code == KeyCode::Enter {
+                            Action::Continue
+                        } else {
+                            super::dashboard::quick_key(self, code).unwrap_or(Action::Continue)
+                        }
+                    }
+                    Page::Profiles if code == KeyCode::Enter && !self.management.focus_profiles => {
+                        if self.management.selected_profile().is_some() {
+                            self.management.focus_profiles = true;
+                        }
+                        Action::Continue
+                    }
+                    Page::Settings
+                        if !press && matches!(code, KeyCode::Enter | KeyCode::Char(' ')) =>
+                    {
+                        Action::Continue
+                    }
+                    Page::Logs => {
+                        self.logs.key(code);
+                        Action::Continue
+                    }
+                    Page::Proxies => self.runtime.proxy_key(code),
+                    Page::Connections => self.runtime.connections.key(code),
+                    _ => self.manage_key(code),
+                };
             }
-            KeyCode::Char('E') if self.page == Page::Logs => return self.export_logs(),
-            code if self.page == Page::Dashboard => {
-                return super::dashboard::quick_key(self, code)
-                    .unwrap_or_else(|| self.manage_key(code));
-            }
-            code if self.page == Page::Logs => self.logs.key(code),
-            code if self.page == Page::Proxies => return self.runtime.proxy_key(code),
-            code if self.page == Page::Connections => return self.runtime.connections.key(code),
-            code => return self.manage_key(code),
         }
         Action::Continue
     }
@@ -426,9 +497,18 @@ impl App {
             return Action::Continue;
         }
         if download {
+            let snapshot = &self.management.snapshot;
+            let command = if !snapshot.kernel_available
+                && (snapshot.quick_pending
+                    || !snapshot.has_config && !snapshot.quick_target.is_empty())
+            {
+                management::Command::QuickInstallKernel
+            } else {
+                management::Command::InstallUpdate
+            };
             self.confirm = Some((
                 "Download or update the official sing-box kernel?".into(),
-                Action::Manage(management::Command::InstallUpdate),
+                Action::Manage(command),
             ));
             Action::Continue
         } else {
@@ -437,7 +517,8 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Action {
-        if self.help
+        if self.flow_active()
+            || self.help
             || self.menu.is_some()
             || self.confirm.is_some()
             || self.management.modal.is_some()
@@ -461,11 +542,12 @@ impl App {
                             Action::Continue
                         }
                         Hit::Help => {
+                            self.help_scroll = 0;
                             self.help = true;
                             Action::Continue
                         }
                         Hit::Actions => {
-                            self.menu = Some(super::menu::Menu::actions(self));
+                            self.menu = Some(super::menu::Menu::actions());
                             Action::Continue
                         }
                         hit @ (Hit::Subscription(_) | Hit::Profile(_)) => {
@@ -536,6 +618,16 @@ pub(super) struct Logs {
 }
 
 impl Logs {
+    pub(super) fn show_recent(&mut self) {
+        self.query.clear();
+        self.apply_query();
+        self.searching = false;
+        self.pause_at = None;
+        self.level = None;
+        self.offset = 0;
+        self.horizontal = 0;
+    }
+
     fn push(&mut self, stream: LogStream, text: &str) {
         let (label, source) = match stream {
             LogStream::Stdout => ("stdout", 0),
@@ -598,23 +690,6 @@ impl Logs {
             }
             KeyCode::Char('g') | KeyCode::Home => self.offset = self.max_offset(),
             KeyCode::Char('G') | KeyCode::End => self.offset = 0,
-            KeyCode::Char(' ') => {
-                if self.pause_at.take().is_some() {
-                    self.offset = 0;
-                } else {
-                    self.pause_at = Some(self.serial);
-                }
-            }
-            KeyCode::Char('f') => {
-                self.level = match self.level {
-                    None => Some("debug"),
-                    Some("debug") => Some("info"),
-                    Some("info") => Some("warning"),
-                    Some("warning") => Some("error"),
-                    _ => None,
-                };
-                self.offset = 0;
-            }
             KeyCode::Char(level @ ('d' | 'i' | 'w' | 'e')) => {
                 let level = match level {
                     'd' => "debug",
@@ -634,6 +709,30 @@ impl Logs {
             }
             _ => (),
         }
+    }
+
+    pub(super) fn action(&mut self, id: Id) -> Action {
+        match id {
+            Id::PauseLogs => {
+                if self.pause_at.take().is_some() {
+                    self.offset = 0;
+                } else {
+                    self.pause_at = Some(self.serial);
+                }
+            }
+            Id::LogLevel => {
+                self.level = match self.level {
+                    None => Some("debug"),
+                    Some("debug") => Some("info"),
+                    Some("info") => Some("warning"),
+                    Some("warning") => Some("error"),
+                    _ => None,
+                };
+                self.offset = 0;
+            }
+            _ => unreachable!("expected log action"),
+        }
+        Action::Continue
     }
 
     fn search_key(&mut self, key: KeyEvent) {
@@ -767,8 +866,10 @@ mod tests {
         let enter = key(KeyCode::Enter);
         let escape = key(KeyCode::Esc);
 
-        assert!(matches!(app.key(key(KeyCode::Char('a'))), Action::Continue));
-        assert!(matches!(app.key(enter), Action::Continue));
+        assert!(matches!(
+            app.management.add_subscription(),
+            Action::Continue
+        ));
         assert!(app.management.modal.is_some());
         app.management.paste("   ");
         assert!(matches!(app.key(enter), Action::Continue));
@@ -780,8 +881,10 @@ mod tests {
             "invalid names must stay on step one"
         );
 
-        assert!(matches!(app.key(key(KeyCode::Char('a'))), Action::Continue));
-        assert!(matches!(app.key(enter), Action::Continue));
+        assert!(matches!(
+            app.management.add_subscription(),
+            Action::Continue
+        ));
         app.management.paste("  Team  ");
         assert!(matches!(app.key(enter), Action::Continue));
         app.management.paste("ftp://example.test/list");
@@ -821,16 +924,11 @@ mod tests {
             };
             KeyEvent::new(code, modifiers)
         };
-        app.key(key(KeyCode::Char('a')));
-        app.key(key(KeyCode::Enter));
+        app.management.add_subscription();
         let name = "qQ10jk?:srv";
         for ch in name.chars() {
             assert!(matches!(app.key(key(KeyCode::Char(ch))), Action::Continue));
         }
-        assert!(matches!(
-            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Action::Continue
-        ));
         assert!(app.page == Page::Profiles);
         assert!(!app.help);
         assert!(matches!(app.key(key(KeyCode::Enter)), Action::Continue));
@@ -849,23 +947,70 @@ mod tests {
     }
 
     #[test]
-    fn exit_keys_choose_detach_or_stop_on_a_page_and_in_help() {
+    fn exit_keys_never_bypass_stop_confirmation() {
         for help in [false, true] {
-            let mut app = App::new(PathBuf::new());
-            app.help = help;
-            let detach = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
-            let stop = KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT);
-            let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            for key in [
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ] {
+                let mut app = App::new(PathBuf::new());
+                app.event(Event::State(KernelState::Running {
+                    pid: 123,
+                    since: Instant::now(),
+                    attached: true,
+                }));
+                app.help = help;
+                assert!(matches!(
+                    app.key(KeyEvent {
+                        kind: KeyEventKind::Release,
+                        ..key
+                    }),
+                    Action::Continue
+                ));
+                assert!(app.menu.is_none());
+                assert!(matches!(app.key(key), Action::Continue));
+                if help && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    assert!(!app.help && app.menu.is_none());
+                    assert!(matches!(app.key(key), Action::Continue));
+                }
+                assert!(app.menu.is_some());
+                let old = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+                assert!(matches!(app.key(old), Action::Continue));
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                assert!(matches!(app.key(enter), Action::Continue));
+                let stop = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+                assert!(matches!(
+                    app.key(KeyEvent {
+                        kind: KeyEventKind::Repeat,
+                        ..stop
+                    }),
+                    Action::Continue
+                ));
+                assert!(matches!(app.key(stop), Action::Quit(ExitMode::Stop)));
+            }
+        }
+    }
 
-            assert!(matches!(app.key(detach), Action::Quit(ExitMode::Detach)));
-            assert!(matches!(app.key(stop), Action::Quit(ExitMode::Stop)));
-            assert!(matches!(app.key(interrupt), Action::Quit(ExitMode::Stop)));
+    #[test]
+    fn migrated_profile_and_connection_keys_require_explicit_stop_confirmation() {
+        for page in [Page::Profiles, Page::Connections] {
+            let mut app = App::new(PathBuf::new());
+            app.page = page;
+            app.event(Event::State(KernelState::Running {
+                pid: 123,
+                since: Instant::now(),
+                attached: false,
+            }));
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(matches!(app.key(key(KeyCode::Char('x'))), Action::Continue));
+            assert!(app.explicit_confirm());
+            assert!(matches!(app.key(key(KeyCode::Enter)), Action::Continue));
+            assert!(app.confirm.is_none());
+            app.key(key(KeyCode::Char('x')));
             assert!(matches!(
-                app.key(KeyEvent {
-                    kind: KeyEventKind::Release,
-                    ..stop
-                }),
-                Action::Continue
+                app.key(key(KeyCode::Char('y'))),
+                Action::Send(Command::Stop)
             ));
         }
     }
@@ -951,10 +1096,10 @@ mod tests {
     fn pause_freezes_even_with_unused_screen_rows() {
         let mut logs = Logs::default();
         logs.push_level("warning", "first");
-        logs.key(KeyCode::Char(' '));
+        logs.action(Id::PauseLogs);
         logs.push_level("warn", "while paused");
         assert_eq!(logs.visible(20).len(), 1);
-        logs.key(KeyCode::Char(' '));
+        logs.action(Id::PauseLogs);
         assert_eq!(logs.visible(20).len(), 2);
     }
 
@@ -965,7 +1110,7 @@ mod tests {
         logs.push(LogStream::Stderr, "other status");
         logs.query = "CVR".into();
         logs.apply_query();
-        logs.key(KeyCode::Char(' '));
+        logs.action(Id::PauseLogs);
         logs.push(LogStream::Stdout, "connect via redacted late.test");
 
         assert_eq!(logs.visible(10).len(), 1);
@@ -986,10 +1131,12 @@ mod tests {
         app.event(Event::Log(LogStream::Stderr, "unrelated".into()));
         app.event(Event::Log(LogStream::Stdout, "\"previous-id\"".into()));
         app.event(Event::Log(LogStream::Stdout, "]".into()));
-        app.management_event(management::Event::Snapshot(crate::management::Snapshot {
-            privacy_mask: true,
-            ..Default::default()
-        }));
+        app.management_event(management::Event::Snapshot(Box::new(
+            crate::management::Snapshot {
+                privacy_mask: true,
+                ..Default::default()
+            },
+        )));
 
         let Action::CopyLogs(text, _) =
             app.key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT))

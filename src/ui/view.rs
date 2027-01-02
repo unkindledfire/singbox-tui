@@ -39,44 +39,41 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     draw_status(frame, status, app);
     draw_tabs(frame, tabs, app);
-    let mut has_rows = false;
     match app.page {
         Page::Dashboard => draw_dashboard(frame, content, app),
         Page::Proxies => {
-            has_rows =
-                runtime::draw_proxies(frame, content, &mut app.runtime, &mut app.hits, app.state);
+            runtime::draw_proxies(frame, content, &mut app.runtime, &mut app.hits, app.state);
         }
         Page::Profiles => manage::draw_profiles(frame, content, &mut app.management, &mut app.hits),
         Page::Rules => rules::draw(frame, content, app),
         Page::Connections => {
-            has_rows = runtime::draw_connections(
-                frame,
-                content,
-                &mut app.runtime,
-                &mut app.hits,
-                app.state,
-            );
+            runtime::draw_connections(frame, content, &mut app.runtime, &mut app.hits, app.state);
         }
-        Page::Logs => has_rows = draw_logs(frame, content, app),
+        Page::Logs => {
+            draw_logs(frame, content, app);
+        }
         Page::Settings => manage::draw_settings(frame, content, &mut app.management),
     }
-    draw_footer(frame, footer, app, has_rows);
-    if let Some(menu) = &mut app.menu {
-        menu.draw(frame, content);
-        return;
-    }
-    if let Some(modal) = &app.management.modal {
-        manage::draw_modal(frame, content, modal, app.privacy_mask);
+    draw_footer(frame, footer, app);
+    if super::onboarding::draw(frame, content, app) {
         return;
     }
     if let Some((message, _)) = &app.confirm {
-        let popup = centered(content, 58, 5);
+        let popup = centered(content, 66, 6);
         frame.render_widget(Clear, popup);
         let inner = panel(frame, popup, " Confirm ");
         frame.render_widget(
             Paragraph::new(message.as_ref()).wrap(Wrap { trim: false }),
             inner,
         );
+        return;
+    }
+    if let Some(menu) = &app.menu {
+        menu.draw(frame, content, app);
+        return;
+    }
+    if let Some(modal) = &app.management.modal {
+        manage::draw_modal(frame, content, modal, app.privacy_mask);
         return;
     }
     if app.help {
@@ -215,75 +212,59 @@ pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let global: &[Hint] = &[
-        ("1–6 / 7 or 0", "Open page / Settings"),
-        ("h / l", "Previous / next page"),
-        ("↑↓ / j k", "Move selection or scroll"),
-        ("Home / End", "First / last"),
-        (":", "Actions · updates, Doctor, privacy and more"),
-        ("s", "Start when stopped"),
-        ("q", "Quit · choose how to exit when running"),
+fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let common: &[Hint] = &[
+        ("1–7 / [ ]", "Switch page"),
+        ("j/k / ↑↓", "Move or scroll"),
+        ("g/G / Home/End", "First or last"),
+        (":", "Actions · search all commands"),
         ("Esc", "Close or cancel"),
     ];
-    let keys: &[Hint] = match app.page {
-        Page::Dashboard => &[
-            ("↑↓ / Enter", "Select and run a Quick Start step"),
-            ("x / r", "Stop / restart"),
-            ("m", "Change mode"),
-        ],
+    let local: &[Hint] = match app.page {
+        Page::Dashboard => &[("↑↓ / Enter", "Run a Quick Start step")],
         Page::Proxies => &[
-            ("Tab / ← →", "Switch pane"),
-            ("Enter", "Open group / select node"),
-            ("t", "Test node"),
-            ("/  Esc", "Search / clear filter"),
-            (":", "Group test, sort and refresh"),
+            ("Tab / h/l / ←→", "Switch pane"),
+            ("/ / Esc", "Search or clear filter"),
         ],
         Page::Profiles => &[
-            ("Tab / ← →", "Switch pane"),
-            ("a", "Add subscription, nodes or profile"),
-            ("Space", "Toggle subscription"),
-            ("Enter / e", "Apply profile / edit selected item"),
-            (":", "Refresh, delete, preview and roll back"),
+            ("Tab / h/l / ←→", "Switch pane"),
+            ("A", "New profile"),
+            ("Delete", "Delete selected entry"),
         ],
-        Page::Rules => &[("←/→", "Switch section"), ("Enter", "Edit local template")],
+        Page::Rules => &[("h/l / ←→", "Switch section")],
         Page::Connections => &[
-            ("/  Esc", "Search / clear filter"),
-            ("Space", "Pause / resume"),
-            ("x", "Disconnect selected connection"),
-            (":", "Sort, close filtered or close all"),
+            ("/ / Esc", "Search or clear filter"),
+            ("Delete", "Disconnect selected"),
         ],
         Page::Logs => &[
-            ("f", "Cycle level · All, Debug, Info, Warn, Error"),
-            ("/  Esc", "Search / clear filter"),
-            ("Space", "Pause / resume"),
-            ("← →", "Pan across long lines"),
-            (":", "Copy or export matching logs"),
+            ("h/l / ←→", "Pan"),
+            ("/ / Esc", "Search or clear filter"),
+            ("d/i/w/e", "Set log level"),
         ],
-        Page::Settings => &[
-            ("Space", "Toggle selected setting"),
-            ("Enter", "Edit, toggle or run selected action"),
-            (":", "Additional settings and tools"),
-        ],
+        Page::Settings => &[("Enter / Space", "Edit, run or toggle selected setting")],
     };
-    let popup = centered(area, 66, (global.len() + keys.len() + 3) as u16);
+    let registered = super::actions::for_context(app)
+        .map(|id| id.hint())
+        .filter(|(key, _)| !key.is_empty());
+    let rows = common
+        .iter()
+        .copied()
+        .chain(local.iter().copied())
+        .chain(registered)
+        .map(|(keys, label)| {
+            Line::from(vec![
+                Span::styled(column(keys, 18), Theme::key()),
+                Span::raw(label),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let popup = centered(area, 66, (rows.len() + 2) as u16);
     frame.render_widget(Clear, popup);
     let inner = panel(frame, popup, " Shortcuts ");
-    let rows = |items: &[Hint]| {
-        items
-            .iter()
-            .map(|&(key, label)| {
-                Line::from(vec![
-                    Span::styled(column(key, 18), Theme::key()),
-                    Span::styled(label, Theme::LABEL),
-                ])
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut lines = rows(keys);
-    lines.push(Line::default());
-    lines.extend(rows(global));
-    frame.render_widget(Paragraph::new(lines), inner);
+    app.help_scroll = app
+        .help_scroll
+        .min((rows.len() as u16).saturating_sub(inner.height));
+    frame.render_widget(Paragraph::new(rows).scroll((app.help_scroll, 0)), inner);
 }
 
 fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, privacy_mask: bool) {
@@ -298,7 +279,7 @@ fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, privacy_mask: bo
         return;
     }
     let text = privacy::display(&toast.text, privacy_mask);
-    let lines = toast_lines(&text, width - 4, max_rows);
+    let lines = wrapped_lines(&text, width - 4, max_rows);
     let height = lines.len() as u16 + 2;
     let popup = Rect::new(
         area.right() - width,
@@ -314,7 +295,7 @@ fn draw_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, privacy_mask: bo
     );
 }
 
-fn toast_lines(text: &str, width: u16, limit: usize) -> Vec<String> {
+pub(super) fn wrapped_lines(text: &str, width: u16, limit: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for line in text.lines() {
         let text = display_text(line);
@@ -364,7 +345,7 @@ mod tests {
     };
 
     #[test]
-    fn dashboard_actions_button_opens_kernel_maintenance() {
+    fn dashboard_actions_button_opens_searchable_kernel_maintenance() {
         for (width, height) in [(80, 24), (24, 8)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut app = App::new("config.json".into());
@@ -383,6 +364,7 @@ mod tests {
             };
             assert!(matches!(app.mouse(click), Action::Continue));
             assert!(app.menu.is_some());
+            app.paste("check / update kernel");
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             assert!(matches!(
                 app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -642,7 +624,7 @@ mod tests {
         let mut app = App::new("config.json".into());
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let stopped = row(terminal.backend().buffer(), 23);
-        assert!(stopped.starts_with("Enter Open · s Start"), "{stopped}");
+        assert!(stopped.starts_with("s Start · i Quick Import"), "{stopped}");
         assert!(stopped.ends_with(": Actions · ? Help"));
         app.management.snapshot.has_config = true;
         app.state = KernelState::Running {
@@ -652,7 +634,7 @@ mod tests {
         };
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let running = row(terminal.backend().buffer(), 23);
-        for key in ["x Stop", "r Restart", "m Mode", ": Actions", "? Help"] {
+        for key in ["x Stop", "T TUN OFF", "L LAN OFF", ": Actions", "? Help"] {
             assert!(running.contains(key), "{running}");
         }
     }

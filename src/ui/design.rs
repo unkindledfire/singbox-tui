@@ -138,7 +138,7 @@ pub(super) type Hint = (&'static str, &'static str);
 pub(super) fn hints(actions: &[Hint], width: u16) -> Line<'static> {
     let mut spans = Vec::new();
     let mut left = width;
-    for &(key, label) in actions.iter().take(3) {
+    for &(key, label) in actions.iter().take(5) {
         let separator = if spans.is_empty() { "" } else { " · " };
         let needed = separator.cell_width() + key.cell_width() + 1 + label.cell_width();
         if needed > left {

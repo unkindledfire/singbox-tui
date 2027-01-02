@@ -5,6 +5,7 @@ import contextlib
 import errno
 import fcntl
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import termios
 import time
+import threading
 
 
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -226,9 +228,9 @@ def verify(app, kernel, root):
                 session.see(b"Running")
                 eventually(lambda: owns_listener(pid, mixed_port, "loopback"), "Missing loopback listener", session)
                 assert api_status(api_port, secret) == 200
-                session.key(b":")
-                session.see(b"Toggle Privacy Mask")
-                session.key(b"jj\r")
+                # Ratatui writes only cells changed by each filter keystroke.
+                # Verify the operation itself instead of a contiguous frame label.
+                session.key(b":privacy\r")
                 eventually(
                     lambda: b"privacy_mask = true" in settings.read_bytes(),
                     "Actions did not persist Privacy Mask",
@@ -263,23 +265,24 @@ def verify(app, kernel, root):
                     session,
                 )
                 before = (settings.read_bytes(), state_path.read_bytes())
-                session.key(b":")
-                session.see(b"Run Doctor")
-                session.key(b"j\r")
+                session.key(b":doctor\r")
                 session.see(b"Environment diagnostics")
                 session.see(b"Authenticated /version request succeeded")
                 assert (settings.read_bytes(), state_path.read_bytes()) == before
                 session.output.clear()
                 session.key(b"\x1b")
-                session.see(b"Restart")
+                session.see(b"Uptime")
                 session.key(b"q")
                 session.see(b"Stop kernel")
-                session.exit(b"s")
+                session.key(b"s")
+                session.see(b"moved")
+                assert api_status(api_port, secret) == 200
+                session.exit(b"x")
 
             observed_exit = select.poll()
             observed_exit.register(fd, select.POLLIN)
-            assert observed_exit.poll(3000), "Q left the kernel running"
-            assert not state_path.exists(), "Q left the runtime registration"
+            assert observed_exit.poll(3000), "Stop and quit left the kernel running"
+            assert not state_path.exists(), "Stop and quit left the runtime registration"
             assert config.read_text(encoding="utf-8") == original, "source config was modified"
         except BaseException:
             # If startup fails before the state is written, find this test's
@@ -295,10 +298,68 @@ def verify(app, kernel, root):
             raise
 
 
+def verify_quick_import(app, kernel, root):
+    class Feed(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Profile-Title", "Fixture")
+            self.end_headers()
+            self.wfile.write(b"ss://YWVzLTEyOC1nY206Zml4dHVyZQ==@127.0.0.1:445/#Example")
+
+        def log_message(self, *args):
+            pass
+
+    data = root / "quick"
+    data.mkdir()
+    api_port, mixed_port = allocate_ports()
+    (data / "settings.toml").write_text(
+        f"[preferences]\napi_port = {api_port}\nmixed_port = {mixed_port}\n",
+        encoding="utf-8",
+    )
+    token = secrets.token_hex(12)
+    args = [app, "--data-dir", data, "--sing-box", kernel]
+    with http.server.HTTPServer(("127.0.0.1", 0), Feed) as server, contextlib.ExitStack() as stack:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/feed?token={token}"
+
+        def cleanup_quick():
+            runtime = data / "runtime"
+            state = runtime / "core_state.json"
+            if state.exists():
+                pid = json.loads(state.read_text())["identity"]["pid"]
+                fd = open_kernel_pidfd(pid, kernel, runtime)
+                if fd is not None:
+                    try:
+                        cleanup(fd)
+                    finally:
+                        os.close(fd)
+
+        stack.callback(cleanup_quick)
+        with terminal(args, (url, token), rows=24, cols=80) as session:
+            session.see(b"Quick Import")
+            session.key(b"i")
+            session.see(b"Import & start")
+            session.key(b"\x1b[200~" + url.encode() + b"\x1b[201~\r")
+            session.see(b"Copy shell command")
+            session.key(b"c")
+            session.see(b"export all_proxy=")
+            assert token.encode() not in session.output
+            assert (data / "subscriptions.json").is_file()
+            assert (data / "profiles/Default.toml").is_file()
+            eventually(lambda: not (data / ".quick-import.json").exists(), "pending import remained")
+            session.key(b"\rq")
+            session.see(b"Stop kernel")
+            session.exit(b"x")
+
+
 if __name__ == "__main__":
     workspace = Path(__file__).resolve().parents[1]
     app = Path(os.environ.get("BOXTUI_BIN", workspace / "target/debug/boxtui")).resolve(strict=True)
     kernel = Path(os.environ["BOXTUI_TEST_SING_BOX"]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="managed-session-", dir=workspace / "target") as temp:
         verify(app, kernel, Path(temp))
+        verify_quick_import(app, kernel, Path(temp))
+    print("PASS Quick Import, profile binding, startup and shell proxy copy")
     print("PASS start, detach/attach, same-PID LAN reload, privacy persistence, diagnostics, stop")

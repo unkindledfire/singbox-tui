@@ -1,7 +1,10 @@
 mod clash_api;
 mod config;
 mod core;
+mod diagnostic;
 mod doctor;
+#[cfg(target_os = "linux")]
+mod lifecycle;
 mod management;
 mod platform;
 mod privacy;
@@ -29,6 +32,16 @@ async fn main() -> ExitCode {
                 .map(|report| print!("{report}")),
             Err(error) => Err(error),
         },
+        #[cfg(target_os = "linux")]
+        Some(config::CliCommand::Upgrade { check }) => lifecycle::upgrade(check).await,
+        #[cfg(target_os = "linux")]
+        Some(config::CliCommand::Uninstall { purge, dry_run }) => {
+            lifecycle::uninstall(cli.data_dir.as_deref(), purge, dry_run).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(config::CliCommand::Upgrade { .. } | config::CliCommand::Uninstall { .. }) => Err(
+            anyhow::anyhow!("Upgrade and uninstall require Linux or WSL"),
+        ),
         None => match config::load(cli) {
             Ok(settings) => run(settings).await,
             Err(error) => Err(error),

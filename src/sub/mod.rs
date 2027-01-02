@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -259,16 +260,31 @@ impl Store {
         bootstrap: Option<&str>,
         mixed: impl Future<Output = Option<SocketAddr>>,
     ) -> Result<()> {
+        self.refresh_with_title(index, bootstrap, mixed)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn refresh_with_title(
+        &mut self,
+        index: usize,
+        bootstrap: Option<&str>,
+        mixed: impl Future<Output = Option<SocketAddr>>,
+    ) -> Result<Option<String>> {
         let source = self
             .subscriptions
             .get_mut(index)
             .context("subscription no longer exists")?;
         source.last_attempt = Some(timestamp());
-        let (nodes, usage) = source.fetch(bootstrap, mixed).await?;
+        let Fetched {
+            nodes,
+            usage,
+            title,
+        } = source.fetch(bootstrap, mixed).await?;
         source.nodes = nodes;
         source.usage = usage;
         source.updated_at = Some(timestamp());
-        Ok(())
+        Ok(title)
     }
 
     pub fn due(&self, now: u64) -> Vec<usize> {
@@ -357,6 +373,27 @@ impl Store {
     }
 }
 
+struct Fetched {
+    nodes: Vec<Value>,
+    usage: Option<Usage>,
+    title: Option<String>,
+}
+
+fn profile_title(value: &reqwest::header::HeaderValue) -> Option<String> {
+    let value = value.to_str().ok()?;
+    let title = if let Some(encoded) = value.strip_prefix("base64:") {
+        String::from_utf8(STANDARD.decode(encoded).ok()?).ok()?
+    } else {
+        value.to_owned()
+    };
+    let title = title.trim();
+    (!title.is_empty()
+        && title.chars().count() <= 48
+        && !title.chars().any(char::is_control)
+        && !title.contains("://"))
+    .then(|| title.to_owned())
+}
+
 impl Subscription {
     fn validate(&self) -> Result<()> {
         remote_url(&self.url, &["http", "https"]).context("invalid subscription address")?;
@@ -393,7 +430,7 @@ impl Subscription {
         &self,
         bootstrap: Option<&str>,
         mixed: impl Future<Output = Option<SocketAddr>>,
-    ) -> Result<(Vec<Value>, Option<Usage>)> {
+    ) -> Result<Fetched> {
         self.validate()?;
         let url = remote_url(&self.url, &["http", "https"])?;
         tokio::time::timeout(FETCH_DEADLINE, async {
@@ -433,7 +470,7 @@ impl Subscription {
         .context("Subscription download timed out")?
     }
 
-    async fn try_proxy(&self, url: &Url, proxy: &str) -> Result<(Vec<Value>, Option<Usage>)> {
+    async fn try_proxy(&self, url: &Url, proxy: &str) -> Result<Fetched> {
         tokio::time::timeout(
             PROXY_ATTEMPT,
             self.fetch_via(url, Some(proxy), PROXY_ATTEMPT),
@@ -447,7 +484,7 @@ impl Subscription {
         url: &Url,
         proxy: Option<&str>,
         timeout: Duration,
-    ) -> Result<(Vec<Value>, Option<Usage>)> {
+    ) -> Result<Fetched> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .referer(false)
@@ -477,6 +514,10 @@ impl Subscription {
             .get("subscription-userinfo")
             .and_then(|header| header.to_str().ok())
             .and_then(Usage::parse);
+        let title = response
+            .headers()
+            .get("profile-title")
+            .and_then(profile_title);
         if response
             .content_length()
             .is_some_and(|bytes| bytes > MAX_BODY as u64)
@@ -500,7 +541,11 @@ impl Subscription {
         let nodes = tokio::task::spawn_blocking(move || format::parse(&input))
             .await
             .context("subscription parser task failed")??;
-        Ok((nodes, usage))
+        Ok(Fetched {
+            nodes,
+            usage,
+            title,
+        })
     }
 
     pub fn outbounds(&self) -> Result<Vec<Value>> {

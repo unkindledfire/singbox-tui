@@ -219,13 +219,22 @@ impl Library {
         if let Some(path) = entry.raw_path(&profile) {
             return render_raw(&path, profile.inject_api, preferences);
         }
+        self.render_managed(&profile, preferences, sources)
+    }
+
+    pub(crate) fn render_managed(
+        &self,
+        profile: &Profile,
+        preferences: &Preferences,
+        sources: &crate::sub::Store,
+    ) -> Result<Rendered> {
         let templates = Templates {
             route: self.read_template(Template::Routing)?,
             dns: self.read_template(Template::Dns)?,
             inbounds: self.read_template(Template::Inbounds)?,
         };
         let nodes = sources.active_outbounds(&profile.subscriptions)?;
-        let value = compile(preferences, &profile, templates, nodes)?;
+        let value = compile(preferences, profile, templates, nodes)?;
         Ok(Rendered {
             bytes: serde_json::to_vec_pretty(&value)?,
             working_dir: self.templates.clone(),
@@ -235,12 +244,13 @@ impl Library {
     fn read_template(&self, template: Template) -> Result<Value> {
         let name = template.filename();
         let path = self.templates.join(name);
-        let bytes = fs::read(path).with_context(|| format!("Reading {name}"))?;
-        serde_json::from_slice(&bytes).with_context(|| format!("Invalid JSON in {name}"))
+        let bytes = fs::read(&path).with_context(|| format!("Reading {}", path.display()))?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("Invalid JSON in {}", path.display()))
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 48
         && name

@@ -1,5 +1,6 @@
 //! The first two rows and the last row have the same role on every page.
 use super::{
+    actions::Id,
     app::{App, Hit, Page, display_text},
     design::{Hint, Theme, hints},
     runtime::bytes,
@@ -24,7 +25,9 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(exits.right_aligned(), area);
     let running = matches!(app.state, KernelState::Running { .. });
     let (mut state, color) = kernel_status(&app.state);
-    if running && area.width < 112 {
+    if app.read_only() {
+        state = app.flow.owner.label().to_owned();
+    } else if running && area.width < 112 {
         state = "Running".into();
     }
     let dot = if running { '●' } else { '○' };
@@ -186,11 +189,10 @@ fn search(app: &App) -> Option<(&str, bool)> {
     }
 }
 
-fn actions(app: &App, has_rows: bool) -> Vec<Hint> {
+fn actions(app: &App) -> Vec<Hint> {
+    use Id::*;
     let manager = &app.management;
     let stopped = matches!(app.state, KernelState::Stopped | KernelState::Failed);
-    let running = matches!(app.state, KernelState::Running { .. });
-    let online = running && app.runtime.health == Some(Health::Online);
     let filtered = search(app).is_some_and(|(text, _)| !text.is_empty());
     let search_hint = if filtered {
         ("Esc", "Clear filter")
@@ -198,79 +200,131 @@ fn actions(app: &App, has_rows: bool) -> Vec<Hint> {
         ("/", "Search")
     };
     let switch = ("Tab", "Switch pane");
+    let mut keys = Vec::with_capacity(5);
+    let add = |keys: &mut Vec<Hint>, id: Id, label: Option<&'static str>| {
+        if id.unavailable(app).is_none() {
+            let (key, normal) = id.hint();
+            keys.push((key, label.unwrap_or(normal)));
+        }
+    };
     match app.page {
-        Page::Profiles => {
-            if manager.focus_profiles && manager.selected_profile().is_some() {
-                vec![("a", "Add"), ("Enter", "Apply"), ("e", "Edit")]
-            } else if !manager.focus_profiles && manager.selected_subscription().is_some() {
-                vec![("a", "Add"), switch, ("e", "Edit")]
-            } else {
-                vec![("a", "Add"), switch]
+        Page::Dashboard if stopped => {
+            add(&mut keys, Start, None);
+            add(&mut keys, QuickImport, None);
+            add(&mut keys, Check, Some("Check"));
+            if manager.kernel_version.is_none() {
+                add(&mut keys, InstallUpdate, Some("Install"));
             }
         }
-        Page::Settings => manager.settings_hint().into_iter().collect(),
-        Page::Rules if stopped => vec![("s", "Start"), ("←/→", "Section")],
-        Page::Rules => vec![("←/→", "Section"), ("Enter", "Edit")],
         Page::Dashboard => {
-            let mut keys = Vec::with_capacity(3);
-            if super::dashboard::has_quick_start(app) {
-                keys.push(("Enter", "Open"));
-            }
-            if stopped {
-                keys.push(("s", "Start"));
-            } else if running {
-                keys.push(("x", "Stop"));
-                if keys.len() == 1 {
-                    keys.push(("r", "Restart"));
-                }
-                keys.push(("m", "Mode"));
-            }
-            keys
+            add(&mut keys, Stop, None);
+            add(
+                &mut keys,
+                Tun,
+                Some(if manager.snapshot.tun {
+                    "TUN ON"
+                } else {
+                    "TUN OFF"
+                }),
+            );
+            add(
+                &mut keys,
+                Lan,
+                Some(if manager.snapshot.lan {
+                    "LAN ON"
+                } else {
+                    "LAN OFF"
+                }),
+            );
+            add(&mut keys, CopyProxy, Some("Copy proxy"));
+            add(&mut keys, Mode, None);
         }
-        _ if stopped && filtered => vec![("s", "Start"), search_hint],
-        _ if stopped => vec![("s", "Start")],
-        _ if !running => vec![],
+        Page::Profiles if manager.focus_profiles => {
+            add(&mut keys, NewProfile, Some("Add"));
+            add(&mut keys, ApplyProfile, Some("Apply"));
+            add(&mut keys, EditProfile, Some("Edit"));
+            add(&mut keys, Preview, Some("Preview"));
+            add(&mut keys, Rollback, Some("Roll back"));
+            if keys.len() < 3 {
+                keys.push(switch);
+            }
+        }
+        Page::Profiles => {
+            add(&mut keys, AddSubscription, Some("Add"));
+            keys.push(switch);
+            add(&mut keys, ToggleSubscription, Some("Toggle"));
+            add(&mut keys, RefreshSubscription, Some("Refresh"));
+            add(&mut keys, EditSubscription, Some("Edit"));
+        }
+        Page::Settings => {
+            if !app.read_only() {
+                keys.extend(manager.settings_hint());
+            }
+            add(&mut keys, Network, Some("Network"));
+            add(&mut keys, EditSettings, Some("Settings file"));
+            add(&mut keys, Doctor, Some("Doctor"));
+        }
+        Page::Rules => {
+            add(&mut keys, Start, None);
+            keys.push(("←/→", "Section"));
+            add(&mut keys, EditTemplate, Some("Edit"));
+            add(&mut keys, RefreshRules, Some("Refresh"));
+        }
+        _ if stopped => {
+            add(&mut keys, Start, None);
+            if filtered {
+                keys.push(search_hint);
+            }
+        }
         Page::Proxies => {
-            if app.runtime.groups.is_empty() {
-                vec![]
-            } else if app.runtime.proxies.focus_nodes && has_rows && online {
-                vec![("Enter", "Select"), ("t", "Test"), search_hint]
+            if app.runtime.proxies.focus_nodes {
+                add(&mut keys, SelectNode, Some("Select"));
+                add(&mut keys, TestGroup, None);
+                add(&mut keys, TestNode, Some("Test"));
             } else {
-                vec![switch, search_hint]
+                keys.push(switch);
+                add(&mut keys, TestGroup, None);
+            }
+            if !app.runtime.groups.is_empty() {
+                add(&mut keys, SortNodes, Some("Sort"));
+                keys.push(search_hint);
             }
         }
         Page::Connections => {
-            let connections = &app.runtime.connections;
-            let mut keys = Vec::with_capacity(3);
-            if online && has_rows && connections.selected().is_some() {
-                keys.push(("x", "Disconnect"));
-            }
-            if connections.has_connections() || filtered {
+            if app.runtime.connections.has_connections() || filtered {
                 keys.push(search_hint);
+                add(&mut keys, SortConnections, Some("Sort"));
+                let pause_label = if app.runtime.connections.paused {
+                    "Resume"
+                } else {
+                    "Pause"
+                };
+                add(&mut keys, PauseConnections, Some(pause_label));
+                add(&mut keys, Disconnect, Some("Disconnect"));
             }
-            if connections.paused {
-                keys.push(("Space", "Resume"));
-            } else if connections.has_connections() {
-                keys.push(("Space", "Pause"));
-            }
-            keys
         }
         Page::Logs => {
-            let toggle = if app.logs.pause_at.is_some() {
+            keys.push(search_hint);
+            add(&mut keys, LogLevel, Some("Filter"));
+            let pause_label = if app.logs.pause_at.is_some() {
                 "Resume"
             } else {
                 "Pause"
             };
-            vec![("f", "Filter"), search_hint, ("Space", toggle)]
+            add(&mut keys, PauseLogs, Some(pause_label));
+            add(&mut keys, CopyLogs, Some("Copy"));
+            add(&mut keys, ExportLogs, Some("Export"));
         }
     }
+    keys
 }
 
-pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App, has_rows: bool) {
+pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     // Reserve the same two right-aligned targets on every page. Dialogs and
     // text input keep the anchors dimmed and take exclusive control of input.
     let editing = search(app).is_some_and(|(_, active)| active);
-    let blocked = app.menu.is_some()
+    let blocked = app.flow_active()
+        || app.menu.is_some()
         || app.management.modal.is_some()
         || app.confirm.is_some()
         || app.help
@@ -304,8 +358,19 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App, has_
         width: area.width.saturating_sub(width + 1),
         ..area
     };
+    if app.flow_active() {
+        return;
+    }
+    if app.confirm.is_some() {
+        let approve = if app.explicit_confirm() { "y" } else { "Enter" };
+        frame.render_widget(
+            hints(&[(approve, "Confirm"), ("Esc", "Cancel")], area.width),
+            area,
+        );
+        return;
+    }
     if let Some(menu) = &app.menu {
-        frame.render_widget(hints(menu.hints(), area.width), area);
+        frame.render_widget(hints(menu.hints(app.can_detach()), area.width), area);
         return;
     }
     if let Some(modal) = &app.management.modal {
@@ -313,13 +378,11 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App, has_
         frame.render_widget(hints(keys, area.width), area);
         return;
     }
-    if app.confirm.is_some() || app.help {
-        let keys: &[Hint] = if app.confirm.is_some() {
-            &[("Enter", "Confirm"), ("Esc", "Cancel")]
-        } else {
-            &[("Esc", "Close help")]
-        };
-        frame.render_widget(hints(keys, area.width), area);
+    if app.help {
+        frame.render_widget(
+            hints(&[("↑↓", "Scroll"), ("Esc", "Close help")], area.width),
+            area,
+        );
         return;
     }
     if let Some((query, true)) = search(app) {
@@ -349,6 +412,6 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App, has_
         );
         return;
     }
-    let keys = actions(app, has_rows);
+    let keys = actions(app);
     frame.render_widget(hints(&keys, area.width), area);
 }

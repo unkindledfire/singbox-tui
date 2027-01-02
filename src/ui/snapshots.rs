@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     clash_api::{self, Connection, Connections, Group, Mode, Node, Rule, Traffic},
-    core::{Command, Event, ExitMode, KernelState, LogStream, NoticeLevel},
+    core::{Event, ExitMode, KernelState, LogStream, NoticeLevel},
     management::{self, ProfileSummary, Snapshot, SubscriptionSummary},
 };
 
@@ -32,7 +32,7 @@ const SAMPLE_PREVIEW: &str = r#"{
   "route": { "final": "日常 Daily" }
 }"#;
 
-fn seeded_app() -> App {
+pub(super) fn seeded_app() -> App {
     let mut app = App::new("/data/boxtui/runtime/config.json".into());
     app.event(Event::Version("1.14.10".into()));
     app.event(Event::State(KernelState::Running {
@@ -40,6 +40,12 @@ fn seeded_app() -> App {
         since: Instant::now(),
         attached: true,
     }));
+    app.detach_available = cfg!(target_os = "linux");
+    let mixed = "127.0.0.1:2080".parse().unwrap();
+    app.event(Event::Access {
+        mixed: Some((mixed, mixed)),
+        tun: false,
+    });
     app.runtime_event(clash_api::Event::Reset { controller: true });
     app.runtime_event(clash_api::Event::Health(clash_api::Health::Online));
     app.runtime_event(clash_api::Event::Mode(Mode::Rule));
@@ -135,54 +141,55 @@ fn seeded_app() -> App {
         LogStream::Stderr,
         "ERROR connection handshake expired".into(),
     ));
-    app.management.event(management::Event::Snapshot(Snapshot {
-        subscriptions: vec![
-            SubscriptionSummary {
-                name: "海外 Overseas".into(),
-                enabled: true,
-                nodes: 42,
-                used: 28 * GIB,
-                total: Some(100 * GIB),
-                expire: Some(1_893_456_000),
-                updated_at: Some(1_800_000_000),
-                needs_validation: false,
-            },
-            SubscriptionSummary {
-                name: "备用 Backup".into(),
-                enabled: false,
-                nodes: 3,
-                used: 0,
-                total: None,
-                expire: None,
-                updated_at: None,
-                needs_validation: false,
-            },
-        ],
-        profiles: vec![
-            ProfileSummary {
-                name: "日常 Daily".into(),
-                active: true,
-                raw: false,
-            },
-            ProfileSummary {
-                name: "本地 Local".into(),
-                active: false,
-                raw: true,
-            },
-        ],
-        active_profile: Some("日常 Daily".into()),
-        has_config: true,
-        data_dir: "/data/boxtui".into(),
-        mixed_port: 2080,
-        api_port: 9090,
-        has_api_secret: true,
-        delay_url: "https://probe.example.test/generate_204".into(),
-        refresh_seconds: 3,
-        kernel: "/usr/local/bin/sing-box".into(),
-        local_nodes: 2,
-        release: Some("1.14.11".into()),
-        ..Snapshot::default()
-    }));
+    app.management
+        .event(management::Event::Snapshot(Box::new(Snapshot {
+            subscriptions: vec![
+                SubscriptionSummary {
+                    name: "海外 Overseas".into(),
+                    enabled: true,
+                    nodes: 42,
+                    used: 28 * GIB,
+                    total: Some(100 * GIB),
+                    expire: Some(1_893_456_000),
+                    updated_at: Some(1_800_000_000),
+                    needs_validation: false,
+                },
+                SubscriptionSummary {
+                    name: "备用 Backup".into(),
+                    enabled: false,
+                    nodes: 3,
+                    used: 0,
+                    total: None,
+                    expire: None,
+                    updated_at: None,
+                    needs_validation: false,
+                },
+            ],
+            profiles: vec![
+                ProfileSummary {
+                    name: "日常 Daily".into(),
+                    active: true,
+                    raw: false,
+                },
+                ProfileSummary {
+                    name: "本地 Local".into(),
+                    active: false,
+                    raw: true,
+                },
+            ],
+            active_profile: Some("日常 Daily".into()),
+            has_config: true,
+            data_dir: "/data/boxtui".into(),
+            mixed_port: 2080,
+            api_port: 9090,
+            has_api_secret: true,
+            delay_url: "https://probe.example.test/generate_204".into(),
+            refresh_seconds: 3,
+            kernel: "/usr/local/bin/sing-box".into(),
+            local_nodes: 2,
+            release: Some("1.14.11".into()),
+            ..Snapshot::default()
+        })));
     app
 }
 
@@ -224,8 +231,7 @@ fn submit_fixture_import(app: &mut App) {
     );
     app.page = Page::Profiles;
     press(app, KeyCode::Left);
-    press(app, KeyCode::Char('a'));
-    press(app, KeyCode::Enter);
+    app.management.add_subscription();
     app.management.paste(IMPORT_NAME);
     press(app, KeyCode::Enter);
     app.management.paste("https://example.test/nodes");
@@ -249,7 +255,7 @@ fn finish_fixture_import(app: &mut App) {
         updated_at: Some(1_800_000_000),
         needs_validation: false,
     });
-    app.management_event(management::Event::Snapshot(snapshot));
+    app.management_event(management::Event::Snapshot(Box::new(snapshot)));
     app.management_event(management::Event::SubscriptionImported {
         name: IMPORT_NAME.into(),
         message: format!("Imported {IMPORT_NAME} · 7 nodes"),
@@ -273,7 +279,7 @@ fn import_completion_preserves_navigation_and_modal_focus() {
         );
         match interaction {
             Some('2') => assert!(app.page == Page::Proxies),
-            Some('a') => assert!(app.menu.is_some()),
+            Some('a') => assert!(app.flow_active()),
             Some('?') => assert!(app.help),
             None | Some('j') => {
                 let action = app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
@@ -301,6 +307,7 @@ fn filtered_disconnect_shows_count_and_invalidates_confirmation_when_controller_
         let image = capture(&mut app, "filtered-disconnect", ": Actions", width, height);
         assert!(image.lines().last().unwrap().contains("Esc Clear filter"));
         press(&mut app, KeyCode::Char(':'));
+        app.paste("close filtered");
         capture(
             &mut app,
             "filtered-menu",
@@ -308,8 +315,6 @@ fn filtered_disconnect_shows_count_and_invalidates_confirmation_when_controller_
             width,
             height,
         );
-        press(&mut app, KeyCode::End);
-        press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         capture(
             &mut app,
@@ -349,15 +354,12 @@ fn capture(app: &mut App, name: &str, expected: &str, width: u16, height: u16) -
     assert!(footer.ends_with(": Actions · ? Help"), "{name}: {footer}");
     assert_eq!(footer.cell_width(), width, "{name}: {footer}");
     let local = footer.trim_end_matches(": Actions · ? Help").trim();
-    assert!(local.split(" · ").count() <= 3, "{name}: {local}");
+    assert!(local.split(" · ").count() <= 5, "{name}: {local}");
     assert!(!local.contains(": Actions"), "{name}: {local}");
     for banned in [
-        "F2",
-        "F8",
         "q/Q",
         "a/A",
         "u/U",
-        "g/G",
         "u / U",
         "a / A",
         "q / Q",
@@ -420,7 +422,7 @@ fn review_frames() {
                 assert!(image.contains("Mixed port") && image.contains("● Running"));
                 let legend = image.lines().find(|l| l.contains('▲')).unwrap();
                 assert!(legend.contains('▼') && legend.to_lowercase().matches("peak").count() == 2);
-                assert!(!image.contains("L LAN") && !image.contains("[U]"));
+                assert!(image.contains("L LAN") && !image.contains("[U]"));
                 assert!(image.contains("→ 1.14.11"));
             }
         }
@@ -449,7 +451,7 @@ fn review_frames() {
         let footer = image.lines().last().unwrap();
         assert!(footer.contains("Esc Clear filter") && footer.contains("? Help"));
         assert!(footer.contains(": Actions"));
-        for unavailable in ["Enter Select", "t Test", "s Sort"] {
+        for unavailable in ["Enter Select", "t Test", "o Sort"] {
             assert!(!footer.contains(unavailable), "{footer}");
         }
         assert_eq!(image.matches("Esc Clear filter").count(), 1);
@@ -477,15 +479,16 @@ fn review_frames() {
         let image = render(&mut app, "connections-paused-filter", "Space Resume");
         assert!(image.lines().last().unwrap().contains("Esc Clear filter"));
         press(&mut app, KeyCode::Esc);
-        let image = render(&mut app, "connections-filter-cleared", "x Disconnect");
+        let image = render(&mut app, "connections-filter-cleared", "d Disconnect");
         assert!(image.lines().last().unwrap().contains("Space Resume"));
 
         app.page = Page::Profiles;
         press(&mut app, KeyCode::Right);
         render(&mut app, "profiles-profile-focus", "日常 Daily");
         press(&mut app, KeyCode::Tab);
-        press(&mut app, KeyCode::Char('a'));
-        render(&mut app, "add-menu", "Add subscription URL");
+        press(&mut app, KeyCode::Char(':'));
+        app.paste("add subscription manually");
+        render(&mut app, "add-menu", "Add subscription manually");
         press(&mut app, KeyCode::Enter);
         app.management.paste("  测试 Lab  ");
         render(&mut app, "import-name", "测试 Lab");
@@ -508,7 +511,7 @@ fn review_frames() {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Char('?'));
-        render(&mut app, "help-profile-focus", "Apply profile");
+        render(&mut app, "help-profile-focus", "Shortcuts");
         press(&mut app, KeyCode::Esc);
         app.management
             .event(management::Event::Preview(SAMPLE_PREVIEW.into()));
@@ -568,7 +571,7 @@ fn review_frames() {
             assert!(status.contains("↑ 56.0 KiB/s  ↓ 448.0 KiB/s"));
         }
         assert!(image.contains("东京 Tokyo") && image.contains("72.0 GiB"));
-        assert!(!image.contains("L LAN"));
+        assert!(image.contains("L LAN"));
 
         app.page = Page::Proxies;
         let image = render(&mut app, "long-proxies", "timeout");
@@ -753,7 +756,7 @@ fn stopped_pages_keep_global_exits_and_offer_only_applicable_actions() {
         ) {
             assert!(screen.contains("Kernel stopped"), "{name}");
             assert!(bottom.contains("s Start"));
-            for unavailable in ["Space Pause", "X Close all", "s Sort", "t Test"] {
+            for unavailable in ["Space Pause", "X Close all", "o Sort", "t Test"] {
                 assert!(!bottom.contains(unavailable), "{bottom}");
             }
             assert!(matches!(
@@ -763,7 +766,7 @@ fn stopped_pages_keep_global_exits_and_offer_only_applicable_actions() {
         }
         if page == Page::Profiles {
             assert!(bottom.contains("a Add"));
-            for unavailable in ["e Edit", "r Refresh", "Space Toggle"] {
+            for unavailable in ["e Edit", "R Refresh", "Space Toggle"] {
                 assert!(!bottom.contains(unavailable), "{bottom}");
             }
         }
@@ -771,22 +774,26 @@ fn stopped_pages_keep_global_exits_and_offer_only_applicable_actions() {
 }
 
 #[test]
-fn running_shortcuts_sort_and_settings_accepts_both_numbers() {
+fn running_shortcuts_sort_and_settings_accepts_only_seven() {
     let mut app = seeded_app();
     for page in [Page::Proxies, Page::Connections] {
         app.page = page;
         assert!(matches!(
-            app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)),
             Action::Continue
         ));
         let screen = capture(&mut app, "sort", "Sort:", 80, 24);
         assert!(!screen.contains("Sort: Default") && !screen.contains("Sort: Kernel"));
     }
-    for key in ['0', '7'] {
-        app.page = Page::Dashboard;
-        press(&mut app, KeyCode::Char(key));
-        assert!(app.page == Page::Settings);
-    }
+    app.page = Page::Dashboard;
+    press(&mut app, KeyCode::Char('0'));
+    assert!(app.page == Page::Dashboard);
+    press(&mut app, KeyCode::Char('7'));
+    assert!(app.page == Page::Settings);
+    press(&mut app, KeyCode::Char(']'));
+    assert!(app.page == Page::Dashboard);
+    press(&mut app, KeyCode::Char('['));
+    assert!(app.page == Page::Settings);
 }
 
 #[tokio::test]
@@ -858,9 +865,9 @@ fn quit_is_explicit_when_running_and_never_leaks_to_the_page() {
     for help in [false, true] {
         app.help = help;
         press(&mut app, KeyCode::Char('q'));
-        let screen = capture(&mut app, "quit", "[s]     Stop kernel & quit", 80, 24);
+        let screen = capture(&mut app, "quit", "[x] Stop kernel & quit", 80, 24);
         if cfg!(target_os = "linux") {
-            assert!(screen.contains("[Enter] Detach (keep sing-box running)"));
+            assert!(screen.contains("[Enter/b] Detach (keep sing-box running)"));
         }
         press(&mut app, KeyCode::Char('3'));
         assert!(app.page == Page::Dashboard);
@@ -869,7 +876,7 @@ fn quit_is_explicit_when_running_and_never_leaks_to_the_page() {
     }
     press(&mut app, KeyCode::Char('q'));
     assert!(matches!(
-        app.key(key(KeyCode::Char('s'))),
+        app.key(key(KeyCode::Char('x'))),
         Action::Quit(ExitMode::Stop)
     ));
     #[cfg(target_os = "linux")]
@@ -889,7 +896,7 @@ fn quit_is_explicit_when_running_and_never_leaks_to_the_page() {
 }
 
 #[test]
-fn global_actions_are_available_from_every_page_and_keep_update_confirmation() {
+fn global_actions_are_searchable_from_every_page_and_keep_update_confirmation() {
     let mut app = seeded_app();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     for page in Page::ALL {
@@ -898,69 +905,41 @@ fn global_actions_are_available_from_every_page_and_keep_update_confirmation() {
         capture(
             &mut app,
             &format!("help-{}", page as usize),
-            "Actions · updates",
+            "Actions · search",
             80,
             24,
         );
         press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::Char(':'));
-        let image = capture(
-            &mut app,
-            &format!("actions-{}", page as usize),
-            "Check / update kernel",
-            80,
-            24,
-        );
-        for label in [
-            "Run Doctor",
-            "Toggle Privacy Mask",
-            "Validate Config",
-            if cfg!(windows) {
-                "Toggle System Proxy"
-            } else {
-                "Toggle Shell Proxy"
-            },
+        for (query, label) in [
+            ("rn dctr", "Run Doctor"),
+            ("privacy", "Toggle Privacy Mask"),
+            ("vldte cfg", "Validate Config"),
+            ("chk updt krnl", "Check / update kernel"),
         ] {
-            assert!(image.contains(label), "{image}");
-        }
-        press(&mut app, KeyCode::Esc);
-        assert!(app.menu.is_none());
-    }
-    for index in 0..=4 {
-        press(&mut app, KeyCode::Char(':'));
-        for _ in 0..index {
-            press(&mut app, KeyCode::Down);
-        }
-        if index == 0 {
-            press(&mut app, KeyCode::Enter);
-            capture(&mut app, "kernel-menu", "Check for updates", 80, 24);
-            assert!(matches!(
-                app.key(enter),
-                Action::Manage(management::Command::CheckUpdate)
-            ));
             press(&mut app, KeyCode::Char(':'));
-            press(&mut app, KeyCode::Enter);
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Enter);
-            assert!(app.confirm.is_some());
-            assert!(matches!(
-                app.key(enter),
-                Action::Manage(management::Command::InstallUpdate)
-            ));
-            continue;
-        }
-        let action = app.key(enter);
-        assert!(matches!(
-            (index, action),
-            (1, Action::Manage(management::Command::Diagnose))
-                | (2, Action::Manage(management::Command::TogglePrivacy))
-                | (3, Action::Send(Command::Check))
-                | (4, Action::Manage(management::Command::ToggleSystemProxy))
-        ));
-        if index == 1 {
+            app.paste(query);
+            capture(&mut app, "action-search", label, 80, 24);
             press(&mut app, KeyCode::Esc);
         }
+        assert!(app.menu.is_none());
     }
+    press(&mut app, KeyCode::Char(':'));
+    app.paste("check / update kernel");
+    assert!(matches!(app.key(enter), Action::KernelMaintenance));
+    app.menu = Some(super::menu::Menu::maintenance());
+    capture(&mut app, "kernel-menu", "Check for updates", 80, 24);
+    assert!(matches!(
+        app.key(enter),
+        Action::Manage(management::Command::CheckUpdate)
+    ));
+    app.menu = Some(super::menu::Menu::maintenance());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.confirm.is_some());
+    assert!(matches!(
+        app.key(enter),
+        Action::Manage(management::Command::InstallUpdate)
+    ));
 }
 
 #[test]
@@ -972,7 +951,7 @@ fn panes_share_navigation_and_add_follows_focus() {
             (KeyCode::Left, false),
             (KeyCode::Tab, true),
             (KeyCode::Tab, false),
-            (KeyCode::Right, true),
+            (KeyCode::Char('l'), true),
             (KeyCode::BackTab, false),
         ] {
             press(&mut app, key);
@@ -987,9 +966,7 @@ fn panes_share_navigation_and_add_follows_focus() {
             );
         }
     }
-    press(&mut app, KeyCode::Char('a'));
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('i'));
     capture(&mut app, "raw-nodes", "Import raw nodes", 80, 24);
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Tab);
@@ -1040,7 +1017,11 @@ fn user_paths_are_compact_and_keep_the_original_file_targets() {
             width,
             height,
         );
-        assert_eq!(image.lines().last().unwrap().trim(), ": Actions · ? Help");
+        let footer = image.lines().last().unwrap();
+        assert!(
+            footer.contains("n Network") && !footer.contains("Enter Edit"),
+            "{footer}"
+        );
     }
     assert_eq!(app.config_path, config);
     assert_eq!(app.management.snapshot.data_dir, dir.display().to_string());

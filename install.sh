@@ -61,23 +61,51 @@ esac
 install_shell_path() (
     path_dir=$HOME/.config/boxtui
     hook='[ ! -r "$HOME/.config/boxtui/path.sh" ] || . "$HOME/.config/boxtui/path.sh"'
+    hook_start='# boxtui PATH >>>'
+    hook_end='# <<< boxtui PATH'
     mkdir -p -- "$path_dir"
-    path_file=$(mktemp "$path_dir/.path.XXXXXXXX")
-    trap 'rm -f -- "$path_file"' EXIT
+    path_work=$(mktemp -d "$path_dir/.path.XXXXXXXX")
+    trap 'rm -rf -- "$path_work"' EXIT
+    manifest=$path_work/install.manifest
+    printf '%s\n' 'boxtui-install-v1' "$install_dir/boxtui" "mirror=$use_mirror" > "$manifest"
+    remember_hook() {
+        grep -Fqx -- "$1" "$manifest" || printf '%s\n' "$1" >> "$manifest"
+    }
+    previous=$path_dir/install.manifest
+    if [ -f "$previous" ] && [ ! -L "$previous" ] &&
+        [ "$(sed -n '1p' "$previous")" = boxtui-install-v1 ]; then
+        sed -n '4,$p' "$previous" | while IFS= read -r startup; do
+            case "$startup" in
+                /*/.profile|/*/.bash_profile|/*/.bash_login|/*/.bashrc|/*/.zshrc)
+                    remember_hook "$startup" ;;
+            esac
+        done
+    fi
     escaped_dir=$(printf '%s' "$install_dir" | sed "s/'/'\\\\''/g")
     {
         printf '%s\n' 'case :${PATH-}: in'
         printf "    *:'%s':*) ;;\n" "$escaped_dir"
         printf "    *) export PATH='%s'%s ;;\n" "$escaped_dir" '${PATH:+:$PATH}'
         printf '%s\n' 'esac'
-    } > "$path_file"
-    mv -fT -- "$path_file" "$path_dir/path.sh"
+    } > "$path_work/path.sh"
 
     add_hook() {
-        if [ -f "$1" ] && grep -Fqx -- "$hook" "$1"; then
+        case "$1" in
+            /*) ;;
+            *) return ;;
+        esac
+        case "$1" in
+            *'
+'*) printf 'Skipping shell startup path containing a newline.\n' >&2; return ;;
+        esac
+        if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+            printf 'Keeping shell startup path %s unchanged.\n' "$1" >&2
             return
         fi
-        printf '\n# boxtui PATH\n%s\n' "$hook" >> "$1"
+        if [ ! -f "$1" ] || ! grep -Fqx -- "$hook" "$1"; then
+            printf '\n%s\n%s\n%s\n' "$hook_start" "$hook" "$hook_end" >> "$1"
+        fi
+        remember_hook "$1"
     }
 
     add_hook "$HOME/.profile"
@@ -94,6 +122,8 @@ install_shell_path() (
     if [ -f "$zsh_dir/.zshrc" ] || [ "${shell##*/}" = zsh ]; then
         add_hook "$zsh_dir/.zshrc"
     fi
+    mv -fT -- "$path_work/path.sh" "$path_dir/path.sh"
+    mv -fT -- "$manifest" "$path_dir/install.manifest"
 )
 
 download() {
@@ -120,6 +150,11 @@ archive=$package.tar.gz
 url=$release_root/download/$version
 umask 077
 mkdir -p -- "$install_dir"
+install_dir=$(cd -- "$install_dir" && pwd -P)
+case "$install_dir" in
+    *:*|*'
+'*) fail "the resolved install directory cannot contain a colon or newline" ;;
+esac
 work=$(mktemp -d "$install_dir/.boxtui-install.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 129' HUP
@@ -164,10 +199,15 @@ chmod 755 "$candidate"
 actual=$("$candidate" --version) || fail "downloaded boxtui could not run"
 [ "$actual" = "boxtui ${version#v}" ] || fail "expected boxtui ${version#v}, got $actual"
 
-mv -fT -- "$candidate" "$install_dir/boxtui"
+[ ! -d "$install_dir/boxtui" ] || fail "the destination is a directory"
 install_shell_path
+mv -fT -- "$candidate" "$install_dir/boxtui"
 printf 'Installed %s at %s\n' "$actual" "$install_dir/boxtui"
 if [ "$(command -v boxtui || true)" != "$install_dir/boxtui" ]; then
-    printf '%s\n' 'Run boxtui in a new shell, or reload PATH now with:' \
-        '  . "$HOME/.config/boxtui/path.sh"'
+    escaped_bin=$(printf '%s' "$install_dir/boxtui" | sed "s/'/'\\\\''/g")
+    printf "\nStart now:\n  '%s'\n" "$escaped_bin"
+    printf '%s\n' 'To enable boxtui on PATH in this shell, run:' \
+        '  . "$HOME/.config/boxtui/path.sh"' 'Then run:' '  boxtui'
+else
+    printf '%s\n' 'Start now:' '  boxtui'
 fi

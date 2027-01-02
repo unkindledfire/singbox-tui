@@ -13,6 +13,7 @@ use ratatui::{
 use tokio::task::JoinHandle;
 
 use super::{
+    actions::Id,
     app::{Action, App, Hit, Page, display_text},
     design::{EmptyState, Theme, focus_panel, focus_row},
     runtime::Cursor,
@@ -59,22 +60,23 @@ impl Rules {
         match code {
             KeyCode::Left => self.section = Section::ALL[(index + 2) % 3],
             KeyCode::Right => self.section = Section::ALL[(index + 1) % 3],
-            KeyCode::Char('R') => return Action::Runtime(crate::clash_api::Command::Refresh),
-            KeyCode::Enter | KeyCode::Char('a' | 'd' | 'n') => {
-                self.section = match code {
-                    KeyCode::Char('a') => Section::Routing,
-                    KeyCode::Char('d') => Section::Dns,
-                    KeyCode::Char('n') => Section::Inbounds,
-                    _ => self.section,
-                };
-                return Action::Manage(Command::EditTemplate(self.section.template()));
-            }
             _ if self.section == Section::Routing => self.routing.key(code, rule_count),
             _ => self
                 .cursor
                 .key(code, self.rows.as_ref().map_or(0, Vec::len)),
         }
         Action::Continue
+    }
+
+    pub(super) fn edit(&mut self, id: Id) -> Action {
+        self.section = match id {
+            Id::EditRoute => Section::Routing,
+            Id::EditDns => Section::Dns,
+            Id::EditInbound => Section::Inbounds,
+            Id::EditTemplate => self.section,
+            _ => unreachable!("expected template action"),
+        };
+        Action::Manage(Command::EditTemplate(self.section.template()))
     }
 }
 

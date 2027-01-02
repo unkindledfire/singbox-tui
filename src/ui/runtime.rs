@@ -1,3 +1,4 @@
+use super::actions::Id;
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
@@ -282,34 +283,12 @@ impl Runtime {
         match code {
             KeyCode::Left => self.proxies.focus_nodes = false,
             KeyCode::Right => self.proxies.focus_nodes = true,
-            KeyCode::Char('s') => {
-                let old = self.node().map(|node| node.name.clone());
-                self.proxies.sort = self.proxies.sort.next();
-                self.restore_node(old);
-            }
             KeyCode::Char('/') => self.proxies.search.active = true,
             KeyCode::Esc => {
                 self.proxies.search.clear();
                 self.proxies.node = Cursor::default();
                 self.restore_node(None);
             }
-            KeyCode::Enter if !self.proxies.focus_nodes => self.proxies.focus_nodes = true,
-            KeyCode::Enter => return self.select(),
-            KeyCode::Char('t') => {
-                if let Some(node) = self.node() {
-                    return Action::Runtime(Command::Delay {
-                        nodes: vec![node.name.clone()],
-                    });
-                }
-            }
-            KeyCode::Char('T') => {
-                if let Some(group) = self.group() {
-                    return Action::Runtime(Command::Delay {
-                        nodes: group.nodes.iter().map(|node| node.name.clone()).collect(),
-                    });
-                }
-            }
-            KeyCode::Char('R') => return Action::Runtime(Command::Refresh),
             code => {
                 if self.proxies.focus_nodes {
                     let len = self.proxies.order.len();
@@ -323,6 +302,34 @@ impl Runtime {
                     }
                 }
             }
+        }
+        Action::Continue
+    }
+
+    pub(super) fn proxy_action(&mut self, id: Id) -> Action {
+        match id {
+            Id::SortNodes => {
+                let old = self.node().map(|node| node.name.clone());
+                self.proxies.sort = self.proxies.sort.next();
+                self.restore_node(old);
+            }
+            Id::SelectNode if !self.proxies.focus_nodes => self.proxies.focus_nodes = true,
+            Id::SelectNode => return self.select(),
+            Id::TestNode => {
+                if let Some(node) = self.node() {
+                    return Action::Runtime(Command::Delay {
+                        nodes: vec![node.name.clone()],
+                    });
+                }
+            }
+            Id::TestGroup => {
+                if let Some(group) = self.group() {
+                    return Action::Runtime(Command::Delay {
+                        nodes: group.nodes.iter().map(|node| node.name.clone()).collect(),
+                    });
+                }
+            }
+            _ => unreachable!("expected proxy action"),
         }
         Action::Continue
     }
@@ -434,7 +441,7 @@ impl Sort {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Cursor {
     pub index: usize,
     offset: usize,
@@ -741,12 +748,19 @@ impl ConnectionView {
                 self.cursor = Cursor::default();
                 self.rebuild_order(None);
             }
-            KeyCode::Char('s') => {
+            code => self.cursor.key(code, self.order.len()),
+        }
+        Action::Continue
+    }
+
+    pub(super) fn action(&mut self, id: Id) -> Action {
+        match id {
+            Id::SortConnections => {
                 let before = self.selected().map(|connection| connection.id.clone());
                 self.sort = self.sort.next();
                 self.rebuild_order(before);
             }
-            KeyCode::Char(' ') => {
+            Id::PauseConnections => {
                 self.paused = !self.paused;
                 if !self.paused
                     && let Some(pending) = self.pending.take()
@@ -754,18 +768,18 @@ impl ConnectionView {
                     self.replace_shown(pending);
                 }
             }
-            KeyCode::Char('x') => {
+            Id::Disconnect => {
                 if let Some(connection) = self.selected() {
                     return Action::Runtime(Command::Disconnect(Some(connection.id.clone())));
                 }
             }
-            KeyCode::Char('X') => {
+            Id::DisconnectAll => {
                 return Action::Confirm(
                     "Disconnect all active connections?",
                     Command::Disconnect(None),
                 );
             }
-            KeyCode::Char('D') if self.can_disconnect_filtered() => {
+            Id::DisconnectFiltered if self.can_disconnect_filtered() => {
                 let mut seen = std::collections::HashSet::new();
                 let ids: Vec<_> = self
                     .order
@@ -784,7 +798,8 @@ impl ConnectionView {
                     Command::DisconnectMany(ids),
                 );
             }
-            code => self.cursor.key(code, self.order.len()),
+            Id::DisconnectFiltered => (),
+            _ => unreachable!("expected connection action"),
         }
         Action::Continue
     }
@@ -1480,15 +1495,15 @@ mod tests {
         view.update(snapshot(vec![z, a]), Instant::now());
 
         assert_eq!(view.selected().unwrap().id, "z");
-        view.key(KeyCode::Char('s')); // total
+        view.action(Id::SortConnections); // total
         assert_eq!(view.order, [1, 0]);
         assert_eq!(view.selected().unwrap().id, "z");
         for _ in 0..3 {
-            view.key(KeyCode::Char('s')); // age, rate, rule
+            view.action(Id::SortConnections); // age, rate, rule
         }
         assert!(view.sort == ConnectionSort::Rule);
         assert_eq!(view.order, [0, 1]);
-        view.key(KeyCode::Char('s'));
+        view.action(Id::SortConnections);
         assert!(view.sort == ConnectionSort::Target);
         assert_eq!(view.order, [1, 0]);
         assert_eq!(view.selected().unwrap().id, "z");
@@ -1506,16 +1521,22 @@ mod tests {
             time,
         );
         assert!(!view.can_disconnect_filtered());
-        assert!(matches!(view.key(KeyCode::Char('D')), Action::Continue));
+        assert!(matches!(
+            view.action(Id::DisconnectFiltered),
+            Action::Continue
+        ));
         for ch in "z".chars() {
             view.search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        assert!(matches!(view.key(KeyCode::Char('D')), Action::Continue));
+        assert!(matches!(
+            view.action(Id::DisconnectFiltered),
+            Action::Continue
+        ));
         view.key(KeyCode::Esc);
         for ch in "a.ex".chars() {
             view.search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        let confirm = view.key(KeyCode::Char('D'));
+        let confirm = view.action(Id::DisconnectFiltered);
         view.update(
             snapshot(vec![connection("new", "a.example.test", 0)]),
             time + Duration::from_secs(1),

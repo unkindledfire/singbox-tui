@@ -1,9 +1,10 @@
-# Source this file so the new PATH is available in the current terminal.
+#!/bin/sh
+# Run with sh to keep the calling shell unchanged. When sourced, only PATH is updated.
 if (
     installer=$(mktemp) || exit 1
     trap 'rm -f -- "$installer"' EXIT
-    source_url=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.0.8/install.sh
-    digest=d952e4868508cf8f0b75d383c7d0f5b183bca021b6b8806447b63076ae5d3be2
+    source_url=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.0.9/install.sh
+    digest=783e324b843366c5285b465df150109c72248bb5c70a92aface0091e6cf47e36
 
     fetch_installer() {
         curl -q -fsSL --proto '=https' --proto-redir '=https' \

@@ -1,9 +1,12 @@
+mod actions;
 mod app;
 mod chrome;
 mod dashboard;
 mod design;
+mod diagnostic;
 mod manage;
 mod menu;
+mod onboarding;
 mod output;
 mod rules;
 mod runtime;
@@ -24,6 +27,7 @@ use futures_util::StreamExt;
 use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend, layout::Rect};
 use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 
+use crate::core::ownership::{self, RuntimeOwnership};
 use crate::core::{Command, Event, ExitMode, NoticeLevel};
 use crate::{clash_api, management};
 
@@ -89,10 +93,23 @@ pub async fn run(
     let mut runtime_open = true;
     let mut management_open = true;
     let mut clipboard: Option<String> = None;
+    let mut service = ownership::external_service().await;
+    let mut refresh = Box::pin(refresh_service());
 
     loop {
+        let pid = match app.state {
+            crate::core::KernelState::Running { pid, .. } => Some(pid),
+            _ => None,
+        };
+        app.flow.owner = RuntimeOwnership::classify(service, Ok(pid));
+        app.open_deferred();
         templates.sync(&mut app);
         tokio::select! {
+            current = &mut refresh => {
+                redraw |= current != service;
+                service = current;
+                refresh = Box::pin(refresh_service());
+            }
             rows = templates.next() => {
                 app.management.rules.rows = Some(rows);
                 redraw = true;
@@ -159,7 +176,15 @@ pub async fn run(
                 None => runtime_open = false,
             },
             event = services.management_events.recv(), if management_open => match event {
-                Some(management::Event::EditFile(path)) => {
+                Some(management::Event::QuickImport(state)) => {
+                    app.quick_event(state);
+                    redraw = true;
+                }
+                Some(management::Event::Failure(error)) => {
+                    app.report_failure(error);
+                    redraw = true;
+                }
+                Some(management::Event::EditFile(path)) if !app.read_only() => {
                     services.app = Some(app);
                     return Ok(Outcome::Edit(path));
                 },
@@ -167,6 +192,9 @@ pub async fn run(
                     // A queued copy must use the privacy mode it was produced for.
                     if matches!(&event, management::Event::Snapshot(snapshot) if snapshot.privacy_mask != app.privacy_mask) {
                         clipboard = None;
+                    }
+                    if matches!(&event, management::Event::Snapshot(snapshot) if snapshot.privacy_mask) {
+                        app.flow.hide_shell();
                     }
                     app.management_event(event);
                     redraw = true;
@@ -177,6 +205,11 @@ pub async fn run(
     }
 }
 
+async fn refresh_service() -> ownership::ExternalService {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    ownership::external_service().await
+}
+
 fn apply(
     action: Action,
     app: &mut App,
@@ -184,6 +217,31 @@ fn apply(
     services: &Services,
     clipboard: &mut Option<String>,
 ) -> Option<ExitMode> {
+    use management::Command as Manage;
+    // Check at execution too. A confirmation may have been opened before a
+    // service was detected, and mouse/actions share this dispatch boundary.
+    if app.read_only() {
+        match &action {
+            Action::Quit(_) => return Some(ExitMode::Detach),
+            Action::Continue
+            | Action::CopyLogs(..)
+            | Action::Manage(
+                Manage::Diagnose
+                | Manage::ExportDiagnostic(_)
+                | Manage::ExportLogs(_)
+                | Manage::TogglePrivacy
+                | Manage::Preview,
+            ) => {}
+            _ => {
+                app.abort_progress();
+                app.notify(
+                    NoticeLevel::Warning,
+                    "Read-only · F2 for service details".into(),
+                );
+                return None;
+            }
+        }
+    }
     match action {
         Action::CheckKernel | Action::UpdateKernel => {
             let next = app.kernel_update(matches!(action, Action::UpdateKernel));
@@ -208,6 +266,7 @@ fn apply(
         Action::ConfirmOwned(message, command) => {
             app.confirm = Some((message.into(), Action::Runtime(command)))
         }
+        Action::CopyProxy(text) => *clipboard = Some(text),
         Action::CopyLogs(text, truncated) => {
             *clipboard = Some(text);
             let message = if truncated {
@@ -232,8 +291,11 @@ fn apply(
             if sent && let Some(name) = import {
                 app.notify(NoticeLevel::Info, format!("Importing subscription {name}…"));
                 app.pending_import_focus = Some(name);
-            } else if !sent && diagnose {
-                app.management.modal = None;
+            } else if !sent {
+                app.abort_progress();
+                if diagnose {
+                    app.management.modal = None;
+                }
             }
         }
         Action::Continue => (),
@@ -299,3 +361,6 @@ async fn terminal_events(sender: mpsc::Sender<DriverEvent>) {
         }
     }
 }
+
+#[cfg(test)]
+mod screenshots;

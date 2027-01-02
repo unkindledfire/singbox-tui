@@ -206,6 +206,7 @@ impl Management {
                     title: "Network settings".into(),
                     input: FormInput { text, cursor },
                     kind: FormKind::Network,
+                    save_focused: false,
                     masked: false,
                 });
             }
@@ -213,6 +214,11 @@ impl Management {
                 self.event(Event::Preview("Could not open network settings".into()));
             }
         }
+    }
+
+    pub(in crate::ui) fn edit_network(&mut self) -> Action {
+        self.open_network_form(None);
+        Action::Continue
     }
 
     pub(super) fn settings_key(
@@ -223,12 +229,6 @@ impl Management {
         self.settings.index = self.settings.index.max(1);
         let setting = SETTINGS[self.settings.index];
         let command = match code {
-            KeyCode::Char('e') => Command::EditSettings,
-            KeyCode::Char('M') => Command::ToggleGithubMirror,
-            KeyCode::Char('n') => {
-                self.open_network_form(None);
-                return Action::Continue;
-            }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if code != KeyCode::Enter && !matches!(setting.access(self), Access::Switch(_)) {
                     return Action::Continue;

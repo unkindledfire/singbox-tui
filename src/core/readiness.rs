@@ -83,12 +83,64 @@ impl Readiness {
         running: &mut Running,
         incumbent: Option<&Sockets>,
     ) -> Result<()> {
+        let result = self.wait_for_listeners(running, incumbent).await;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = result {
+            // An early exit can remove the log files before the async tailer
+            // delivers the fatal line. Read only this candidate's bounded tail.
+            let files = super::KernelLogFiles::for_config(running.config.path());
+            let credentials = running.credentials.clone();
+            let detail = tokio::task::spawn_blocking(move || {
+                [files.stderr, files.stdout].iter().find_map(|path| {
+                    use std::io::{Read, Seek, SeekFrom};
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(path)
+                        .ok()?;
+                    let metadata = file.metadata().ok()?;
+                    if !metadata.is_file() {
+                        return None;
+                    }
+                    let offset = metadata.len().saturating_sub(16 * 1024);
+                    file.seek(SeekFrom::Start(offset)).ok()?;
+                    let mut bytes = Vec::new();
+                    file.take(16 * 1024).read_to_end(&mut bytes).ok()?;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let line = text
+                        .lines()
+                        .skip(usize::from(offset != 0))
+                        .filter(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower.contains("fatal") || lower.contains("error")
+                        })
+                        .last()?;
+                    let credentials = credentials
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Some(kernel::redact(line, &credentials))
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            return Err(match detail {
+                Some(line) => error.context(line),
+                None => error,
+            });
+        }
+        result
+    }
+
+    async fn wait_for_listeners(
+        &self,
+        running: &mut Running,
+        incumbent: Option<&Sockets>,
+    ) -> Result<()> {
         if self.ports.is_empty() {
             if let Ok(status) = time::timeout(NO_LISTENER_GRACE, running.process.wait()).await {
-                bail!(
-                    "sing-box exited while applying configuration ({}) · 6 Logs",
-                    status?
-                );
+                bail!("sing-box exited while applying configuration ({})", status?);
             }
             return Ok(());
         }
@@ -97,14 +149,14 @@ impl Readiness {
         let mut reason = anyhow::anyhow!("expected TCP listeners have not opened");
         while Instant::now() < until {
             if let Some(status) = running.process.poll_exit()? {
-                bail!("sing-box exited while applying configuration ({status}) · 6 Logs");
+                bail!("sing-box exited while applying configuration ({status})");
             }
             match time::timeout_at(until, self.listeners_ready(running.process.id(), incumbent))
                 .await
             {
                 Ok(Ok(())) => {
                     if let Some(status) = running.process.poll_exit()? {
-                        bail!("sing-box exited while applying configuration ({status}) · 6 Logs");
+                        bail!("sing-box exited while applying configuration ({status})");
                     }
                     return Ok(());
                 }
@@ -113,7 +165,7 @@ impl Readiness {
             }
             time::sleep(SAMPLE_INTERVAL).await;
         }
-        Err(reason.context("sing-box readiness check timed out · 6 Logs"))
+        Err(reason.context("sing-box readiness check timed out"))
     }
 
     async fn listeners_ready(&self, pid: u32, incumbent: Option<&Sockets>) -> Result<()> {
@@ -239,6 +291,21 @@ pub(super) fn local_mixed_listener(
     }
     let (owned, listeners) = process_listeners(pid)?;
     Ok(mixed_candidate(config, &listeners, &owned))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn access_addresses(
+    pid: u32,
+    config: &serde_json::Value,
+) -> Option<(SocketAddr, SocketAddr)> {
+    let client = local_mixed_listener(pid, config).ok()??;
+    let bind = config["inbounds"].as_array()?.iter().find(|inbound| {
+        inbound["type"] == "mixed"
+            && inbound["listen_port"].as_u64() == Some(client.port().into())
+            && probe_host(inbound["listen"].as_str().unwrap_or("::")) == client.ip().to_string()
+    })?;
+    let ip = bind["listen"].as_str().unwrap_or("::").parse().ok()?;
+    Some((SocketAddr::new(ip, client.port()), client))
 }
 
 #[cfg(target_os = "linux")]

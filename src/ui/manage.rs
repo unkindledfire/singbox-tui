@@ -21,6 +21,7 @@ use crate::{
 };
 
 use super::{
+    actions::Id,
     app::{Action, App, Hit, HitMap, Page, display_text},
     design::{
         EmptyState, Hint, Theme, focus_panel, focus_row, home_path, middle_elide, panel, toggle,
@@ -49,6 +50,7 @@ pub(super) enum Modal {
         input: FormInput,
         kind: FormKind,
         masked: bool,
+        save_focused: bool,
     },
     Preview {
         text: String,
@@ -136,21 +138,21 @@ impl SubscriptionInput {
 
 #[derive(Default)]
 pub(super) struct FormInput {
-    text: String,
+    pub(super) text: String,
     cursor: usize,
 }
 
 impl FormInput {
     const LIMIT: usize = 128 * 1024;
 
-    fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, text: &str) {
         let remaining = Self::LIMIT.saturating_sub(self.text.len());
         let end = text.floor_char_boundary(remaining.min(text.len()));
         self.text.insert_str(self.cursor, &text[..end]);
         self.cursor += end;
     }
 
-    fn visible_line(&self, width: u16) -> Line<'_> {
+    pub(super) fn visible_line(&self, width: u16) -> Line<'_> {
         let (before, after) = self.text.split_at(self.cursor);
         let before_span = Span::raw(before);
         let columns = || {
@@ -182,7 +184,7 @@ impl FormInput {
         .style(focus_row(true, true))
     }
 
-    fn private_line(&self, width: u16) -> Line<'static> {
+    pub(super) fn private_line(&self, width: u16) -> Line<'static> {
         let width = usize::from(width.saturating_sub(1));
         let (before, after) = self.text.split_at(self.cursor);
         let before = before.chars().rev().take(width).count();
@@ -240,7 +242,7 @@ impl FormInput {
             .map_or(range.end, |(index, _)| range.start + index);
     }
 
-    fn key(&mut self, key: KeyEvent) {
+    pub(super) fn key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Backspace => {
                 let previous = self.previous();
@@ -305,7 +307,7 @@ impl Management {
     pub fn event(&mut self, event: Event) -> Option<(NoticeLevel, String)> {
         match event {
             Event::Snapshot(snapshot) => {
-                self.snapshot = snapshot;
+                self.snapshot = *snapshot;
                 self.subscriptions.clamp(self.snapshot.subscriptions.len());
                 self.profiles.clamp(self.snapshot.profiles.len());
             }
@@ -332,6 +334,7 @@ impl Management {
                     title,
                     input: FormInput { text, cursor: 0 },
                     kind: FormKind::Subscription(index),
+                    save_focused: false,
                     masked: true,
                 });
             }
@@ -354,7 +357,7 @@ impl Management {
                     *horizontal = 0;
                 }
             }
-            Event::EditFile(_) => (),
+            Event::EditFile(_) | Event::QuickImport(_) | Event::Failure(_) => (),
         }
         None
     }
@@ -362,6 +365,8 @@ impl Management {
     pub fn modal_key(&mut self, key: KeyEvent) -> Option<Action> {
         let modal = self.modal.as_mut()?;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let press = key.kind == crossterm::event::KeyEventKind::Press;
         if key.code == KeyCode::Esc {
             if let Modal::AddSubscription(input) = modal
                 && input.url.take().is_some()
@@ -379,8 +384,17 @@ impl Management {
                     return Some(Action::Manage(command));
                 }
             }
-            Modal::Form { input, masked, .. } => match key.code {
-                KeyCode::Char('s') if control => {
+            Modal::Form {
+                input,
+                masked,
+                save_focused,
+                ..
+            } => match key.code {
+                KeyCode::Tab | KeyCode::BackTab if press => *save_focused = !*save_focused,
+                code if press
+                    && (code == KeyCode::Char('s') && alt && !control
+                        || code == KeyCode::Enter && !alt && (control || *save_focused)) =>
+                {
                     if let Some(Modal::Form { input, kind, .. }) = self.modal.take() {
                         let text = input.text;
                         let command = match kind {
@@ -394,9 +408,15 @@ impl Management {
                         return Some(Action::Manage(command));
                     }
                 }
-                KeyCode::Char('o') if control && !self.snapshot.privacy_mask => *masked = !*masked,
-                KeyCode::Char('u') if control => *input = FormInput::default(),
-                _ => input.key(key),
+                // If the terminal delivers the legacy key, focus the visible
+                // Save button so its replacement is clear without submitting.
+                KeyCode::Char('s') if control && press => *save_focused = true,
+                KeyCode::Char('o') if control && press && !self.snapshot.privacy_mask => {
+                    *masked = !*masked
+                }
+                KeyCode::Char('u') if control && press => *input = FormInput::default(),
+                _ if !*save_focused && !alt && !control => input.key(key),
+                _ => (),
             },
             Modal::Diagnostic { text, .. }
                 if matches!(key.code, KeyCode::Char('e' | 'E')) && !text.is_empty() =>
@@ -462,6 +482,7 @@ impl Management {
             title: "New profile".into(),
             input: FormInput::default(),
             kind: FormKind::Profile,
+            save_focused: false,
             masked: false,
         });
         Action::Continue
@@ -473,6 +494,7 @@ impl Management {
             title: "Import raw nodes · URI or JSON".into(),
             input: FormInput::default(),
             kind: FormKind::Local,
+            save_focused: false,
             masked: true,
         });
         Action::Continue
@@ -485,98 +507,58 @@ impl Management {
         confirm: &mut Option<(Cow<'static, str>, Action)>,
         rule_count: usize,
     ) -> Action {
-        let command = match page {
+        match page {
             Page::Profiles => {
-                let subscription = self.subscriptions.index;
-                let profile = self.profiles.index;
-                let has_sub = subscription < self.snapshot.subscriptions.len();
-                let has_profile = profile < self.snapshot.profiles.len();
                 match code {
-                    KeyCode::Left => {
-                        self.focus_profiles = false;
-                        return Action::Continue;
+                    KeyCode::Left => self.focus_profiles = false,
+                    KeyCode::Right => self.focus_profiles = true,
+                    _ if self.focus_profiles => {
+                        self.profiles.key(code, self.snapshot.profiles.len())
                     }
-                    KeyCode::Right => {
-                        self.focus_profiles = true;
-                        return Action::Continue;
-                    }
-                    KeyCode::Char('a') if self.focus_profiles => return self.new_profile(),
-                    KeyCode::Char('a') => return self.add_subscription(),
-                    KeyCode::Char('A') => return self.new_profile(),
-                    KeyCode::Char('i') => return self.import_nodes(),
-                    KeyCode::Char('e') if !self.focus_profiles && has_sub => {
-                        Command::EditSubscription(subscription)
-                    }
-                    KeyCode::Char('e') if self.focus_profiles && has_profile => {
-                        Command::EditProfile(profile)
-                    }
-                    KeyCode::Char('o') if self.focus_profiles && has_profile => {
-                        Command::EditRaw(profile)
-                    }
-                    KeyCode::Char('r')
-                        if !self.focus_profiles
-                            && self.selected_subscription().is_some_and(|sub| sub.enabled) =>
-                    {
-                        Command::RefreshSubscription(subscription)
-                    }
-                    KeyCode::Char(' ') if !self.focus_profiles && has_sub => {
-                        Command::ToggleSubscription(subscription)
-                    }
-                    KeyCode::Enter if self.focus_profiles && has_profile => {
-                        Command::ActivateProfile(profile)
-                    }
-                    KeyCode::Enter if has_profile => {
-                        self.focus_profiles = true;
-                        return Action::Continue;
-                    }
-                    KeyCode::Char('p') => Command::Preview,
-                    KeyCode::Char('B') => {
-                        *confirm = Some((
-                            "Roll back to the last working configuration?".into(),
-                            Action::Manage(Command::Rollback),
-                        ));
-                        return Action::Continue;
-                    }
-                    KeyCode::Char('x') if !self.focus_profiles && has_sub => {
-                        *confirm = Some((
-                            "Delete this subscription and its cached nodes?".into(),
-                            Action::Manage(Command::RemoveSubscription(subscription)),
-                        ));
-                        return Action::Continue;
-                    }
-                    KeyCode::Char('x') if self.focus_profiles && has_profile => {
-                        *confirm = Some((
-                            "Delete this profile?".into(),
-                            Action::Manage(Command::RemoveProfile(profile)),
-                        ));
-                        return Action::Continue;
-                    }
-                    code => {
-                        if self.focus_profiles {
-                            self.profiles.key(code, self.snapshot.profiles.len());
-                        } else {
-                            self.subscriptions
-                                .key(code, self.snapshot.subscriptions.len());
-                        }
-                        return Action::Continue;
-                    }
+                    _ => self
+                        .subscriptions
+                        .key(code, self.snapshot.subscriptions.len()),
                 }
+                Action::Continue
             }
-            Page::Rules => return self.rules.key(code, rule_count),
-            Page::Settings => return self.settings_key(code, confirm),
-            Page::Dashboard => match code {
-                KeyCode::Char('L') => {
-                    *confirm = Some((
-                        "Change LAN access for the mixed listener?".into(),
-                        Action::Manage(Command::ToggleLan),
-                    ));
-                    return Action::Continue;
-                }
-                KeyCode::Char('T') => Command::ToggleTun,
-                KeyCode::Char('P') => Command::ToggleSystemProxy,
-                _ => return Action::Continue,
-            },
-            _ => return Action::Continue,
+            Page::Rules => self.rules.key(code, rule_count),
+            Page::Settings => self.settings_key(code, confirm),
+            _ => Action::Continue,
+        }
+    }
+
+    pub(super) fn profile_action(
+        &mut self,
+        id: Id,
+        confirm: &mut Option<(Cow<'static, str>, Action)>,
+    ) -> Action {
+        let subscription = self.subscriptions.index;
+        let profile = self.profiles.index;
+        let command = match id {
+            Id::EditSubscription => Command::EditSubscription(subscription),
+            Id::EditProfile => Command::EditProfile(profile),
+            Id::EditNative => Command::EditRaw(profile),
+            Id::RefreshSubscription => Command::RefreshSubscription(subscription),
+            Id::ToggleSubscription => Command::ToggleSubscription(subscription),
+            Id::ApplyProfile => Command::ActivateProfile(profile),
+            Id::Preview => Command::Preview,
+            Id::Rollback | Id::DeleteSubscription | Id::DeleteProfile => {
+                let (message, command) = match id {
+                    Id::Rollback => (
+                        "Roll back to the last working configuration?",
+                        Command::Rollback,
+                    ),
+                    Id::DeleteSubscription => (
+                        "Delete this subscription and its cached nodes?",
+                        Command::RemoveSubscription(subscription),
+                    ),
+                    Id::DeleteProfile => ("Delete this profile?", Command::RemoveProfile(profile)),
+                    _ => unreachable!(),
+                };
+                *confirm = Some((message.into(), Action::Manage(command)));
+                return Action::Continue;
+            }
+            _ => unreachable!("expected profile action"),
         };
         Action::Manage(command)
     }
@@ -915,14 +897,18 @@ impl Modal {
             }
             Self::AddSubscription(_) => &[("Enter", "Next"), ("Esc", "Cancel")],
             Self::Form {
+                save_focused: true, ..
+            } => &[("Enter", "Save"), ("Tab", "Edit"), ("Esc", "Cancel")],
+            Self::Form {
                 kind: FormKind::Subscription(_) | FormKind::Local,
                 ..
             } if !privacy_mask => &[
-                ("Ctrl+S", "Save"),
+                ("Alt+S", "Save"),
+                ("Tab", "Focus Save"),
                 ("Esc", "Cancel"),
                 ("Ctrl+O", "Reveal/hide"),
             ],
-            Self::Form { .. } => &[("Ctrl+S", "Save"), ("Esc", "Cancel"), ("Ctrl+U", "Clear")],
+            Self::Form { .. } => &[("Alt+S", "Save"), ("Tab", "Focus Save"), ("Esc", "Cancel")],
             Self::Preview { .. } => &[("↑↓", "Scroll"), ("←→", "Pan"), ("Esc", "Back")],
             Self::Diagnostic { text, .. } if !text.is_empty() => {
                 &[("r", "Recheck"), ("e", "Export"), ("Esc", "Back")]
@@ -954,8 +940,20 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
             input,
             masked,
             kind,
+            save_focused,
         } => {
-            let body = panel(frame, popup, visible(title, privacy_mask));
+            let inner = panel(frame, popup, visible(title, privacy_mask));
+            let [body, button] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+            let button_label = if *save_focused {
+                "[ Save ]  Enter · Tab to edit"
+            } else {
+                "[ Save ]  Tab then Enter · Alt+S"
+            };
+            frame.render_widget(
+                Line::styled(button_label, focus_row(*save_focused, true)),
+                button,
+            );
             let row = input.text[..input.line_start()]
                 .bytes()
                 .filter(|byte| *byte == b'\n')
@@ -968,7 +966,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                 .skip(start)
                 .take(usize::from(body.height))
                 .map(|(index, line)| {
-                    let style = focus_row(index == row, true);
+                    let style = focus_row(index == row && !*save_focused, true);
                     let private_network = privacy_mask && matches!(kind, FormKind::Network);
                     let contents = if private_network && !plain_network_setting(line) {
                         let key = line.split_once('=').map(|(key, _)| key.trim());
@@ -980,7 +978,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                     } else if *masked || (privacy_mask && !private_network) {
                         let line = masked_line(line);
                         visible(&line, privacy_mask)
-                    } else if index == row {
+                    } else if index == row && !*save_focused {
                         let column = input.cursor - input.line_start();
                         format!(
                             "{}▏{}",
@@ -1235,15 +1233,12 @@ mod tests {
         view.snapshot.privacy_mask = true;
         view.snapshot.network.mixed_port = 2891;
         view.snapshot.network.tun_addresses = vec!["198.18.10.1/30".into()];
-        assert!(matches!(
-            view.key(Page::Settings, KeyCode::Char('n'), &mut None, 0),
-            Action::Continue
-        ));
+        assert!(matches!(view.edit_network(), Action::Continue));
         let frame = modal_frame(80, 24, &view);
         assert!(frame.contains("mixed_port = 2891"));
         assert!(!frame.contains("198.18.10.1"));
         assert!(!frame.contains("Ctrl+O"));
-        let action = view.modal_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let action = view.modal_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
         let Some(Action::Manage(Command::SetNetwork(text))) = action else {
             panic!("Expected typed network settings");
         };
@@ -1252,10 +1247,39 @@ mod tests {
     }
 
     #[test]
+    fn plain_enter_edits_text_and_tab_then_enter_saves() {
+        let mut view = Management::default();
+        view.import_nodes();
+        view.paste("first");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(matches!(
+            view.modal_key(key(KeyCode::Enter)),
+            Some(Action::Continue)
+        ));
+        view.paste("second");
+        view.modal_key(key(KeyCode::Tab));
+        let frame = modal_frame(52, 16, &view);
+        assert!(frame.contains("[ Save ]") && frame.contains("Enter Save"));
+        assert!(matches!(
+            view.modal_key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat
+            )),
+            Some(Action::Continue)
+        ));
+        assert!(matches!(
+            view.modal_key(key(KeyCode::Enter)),
+            Some(Action::Manage(Command::ImportLocal(text))) if text == "first\nsecond"
+        ));
+        assert!(view.modal.is_none());
+    }
+
+    #[test]
     fn privacy_hides_pasted_subscription_urls_and_preserves_submission() {
         let mut view = Management::default();
         view.snapshot.privacy_mask = true;
-        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.add_subscription();
         view.paste("Example");
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         view.modal_key(enter);
@@ -1289,13 +1313,13 @@ mod tests {
     #[test]
     fn add_uses_the_focused_profiles_list() {
         let mut view = Management::default();
-        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.add_subscription();
         assert!(matches!(view.modal, Some(Modal::AddSubscription(_))));
         assert!(!view.focus_profiles);
 
         view.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         view.key(Page::Profiles, KeyCode::Right, &mut None, 0);
-        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.new_profile();
         assert!(matches!(
             view.modal,
             Some(Modal::Form {
@@ -1309,7 +1333,7 @@ mod tests {
     #[test]
     fn pending_management_events_do_not_replace_subscription_input() {
         let mut view = Management::default();
-        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.add_subscription();
         view.paste("Team");
         view.event(Event::Preview("Earlier preview".into()));
         view.event(Event::Form {
@@ -1328,7 +1352,7 @@ mod tests {
     fn subscription_input_scrolls_to_the_cursor_without_overwriting_borders() {
         let mut terminal = Terminal::new(TestBackend::new(32, 8)).unwrap();
         let mut view = Management::default();
-        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.add_subscription();
         view.paste("  Team  ");
         view.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         view.paste(&format!("https://example.test/{}last", "x".repeat(70_000)));
@@ -1359,7 +1383,7 @@ mod tests {
     fn subscription_input_renders_validation_errors_in_red() {
         let mut terminal = Terminal::new(TestBackend::new(42, 8)).unwrap();
         let mut view = Management::default();
-        view.key(Page::Profiles, KeyCode::Char('a'), &mut None, 0);
+        view.add_subscription();
         view.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         terminal
             .draw(|frame| draw_modal(frame, frame.area(), view.modal.as_ref().unwrap(), false))
@@ -1429,10 +1453,6 @@ mod tests {
             Action::Manage(Command::ToggleTunOption(
                 crate::management::TunOption::AutoRoute
             ))
-        ));
-        assert!(matches!(
-            view.key(Page::Settings, KeyCode::Char('M'), &mut None, 0),
-            Action::Manage(Command::ToggleGithubMirror)
         ));
     }
 }

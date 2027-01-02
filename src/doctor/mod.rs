@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::{
     config::{self, Settings, profiles::Library},
+    core::ownership::{self, EXTERNAL_UNIT, RuntimeOwnership},
     sub::Store,
 };
 
@@ -51,27 +52,42 @@ struct DiagnosticInput {
 }
 
 pub async fn diagnose(settings: Settings) -> Result<Report> {
-    let input = tokio::task::spawn_blocking(move || read_input(&settings)).await?;
+    let (service, input) = tokio::join!(
+        ownership::external_service(),
+        tokio::task::spawn_blocking(move || read_input(&settings)),
+    );
+    let input = input?;
+    let managed = match input.session {
+        Session::Unverified => Err(anyhow::anyhow!(
+            "managed runtime state could not be verified"
+        )),
+        session => Ok(session.pid()),
+    };
+    let ownership = RuntimeOwnership::classify(service, managed);
     let mut report = Report::default();
-    match input.session {
-        Session::Running(pid) => report.add(
-            Status::Ok,
-            "Core",
-            format!("Managed sing-box · PID {pid}"),
-            None,
-        ),
-        Session::Stopped => report.add(
-            Status::Warning,
-            "Core",
-            "No managed sing-box is running for this data directory",
-            Some("Open boxtui and start the core with s."),
-        ),
-        Session::Unverified => report.add(
+    report_ownership(&mut report, ownership);
+    let external_only = matches!(ownership, RuntimeOwnership::ExternalService { .. })
+        || matches!(
+            ownership,
+            RuntimeOwnership::Conflict {
+                managed_pid: None,
+                ..
+            }
+        );
+    #[cfg(target_os = "linux")]
+    let probe = linux::Linux;
+    #[cfg(not(target_os = "linux"))]
+    let probe = Unsupported;
+    if external_only {
+        report.add(
             Status::Unknown,
-            "Core",
-            "Managed runtime state could not be verified",
-            Some("Open boxtui with the same user and data directory to inspect the runtime."),
-        ),
+            "Configuration",
+            "External service configuration is outside this boxtui data directory",
+            Some("Inspect the unit with systemctl cat boxtui-core.service."),
+        );
+        let system = probe.system(None, false, &mut report).await;
+        report_proxy_env(&system, &mut report);
+        return Ok(report);
     }
     let version = match crate::core::executable_version(input.binary.as_deref()).await {
         Ok(version) => {
@@ -111,12 +127,53 @@ pub async fn diagnose(settings: Settings) -> Result<Report> {
             NetworkConfig::default()
         }
     };
-    #[cfg(target_os = "linux")]
-    let probe = linux::Linux;
-    #[cfg(not(target_os = "linux"))]
-    let probe = Unsupported;
     evaluate(&probe, input.session, &network, &mut report).await;
     Ok(report)
+}
+
+fn report_ownership(report: &mut Report, ownership: RuntimeOwnership) {
+    let service_label = |pid| match pid {
+        Some(pid) => format!("{EXTERNAL_UNIT} · PID {pid}"),
+        None => EXTERNAL_UNIT.to_owned(),
+    };
+    match ownership {
+        RuntimeOwnership::Managed { pid } => report.add(
+            Status::Ok,
+            "Core",
+            format!("Managed sing-box · PID {pid}"),
+            None,
+        ),
+        RuntimeOwnership::Stopped => report.add(
+            Status::Warning,
+            "Core",
+            "No managed sing-box is running for this data directory",
+            Some("Open boxtui and start the core with s."),
+        ),
+        RuntimeOwnership::Unknown => report.add(
+            Status::Unknown,
+            "Core",
+            "Runtime ownership unknown · lifecycle controls unavailable",
+            Some("Verify the boxtui user and data directory and check systemctl status boxtui-core.service."),
+        ),
+        RuntimeOwnership::ExternalService { main_pid } => report.add(
+            Status::Ok,
+            "Core",
+            format!("External Service · {} · read-only in boxtui", service_label(main_pid)),
+            Some("Use systemctl status boxtui-core.service or journalctl -u boxtui-core.service. Stop the service with sudo systemctl stop boxtui-core.service."),
+        ),
+        RuntimeOwnership::Conflict { managed_pid, service_pid } => {
+            let managed = match managed_pid {
+                Some(pid) => format!("managed PID {pid}"),
+                None => "unverified managed runtime".to_owned(),
+            };
+            report.add(
+                Status::Warning,
+                "Core",
+                format!("Runtime ownership conflict · {managed} and {} · lifecycle controls unavailable", service_label(service_pid)),
+                Some("Inspect the systemd service with systemctl status boxtui-core.service and verify the managed runtime separately."),
+            );
+        }
+    }
 }
 
 fn read_input(settings: &Settings) -> DiagnosticInput {
@@ -201,6 +258,10 @@ async fn evaluate(
         report_port("Mixed port", *address, true, session, &system, report);
     }
     report_api(probe, session, config, &system, report).await;
+    report_proxy_env(&system, report);
+}
+
+fn report_proxy_env(system: &System, report: &mut Report) {
     if system.proxy_env {
         report.add(
             Status::Warning,

@@ -17,6 +17,7 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 
+use crate::core::ownership::{ExternalService, external_service};
 use crate::{
     clash_api,
     config::{
@@ -29,8 +30,15 @@ use crate::{
 };
 
 pub use crate::config::profiles::Template;
+mod quick_import;
+pub use quick_import::QuickImportState;
+use quick_import::{QuickImport, QuickImportRequest};
 
 pub enum Command {
+    QuickImport { url: String, name: Option<String> },
+    QuickInstallKernel,
+    QuickResume,
+    QuickCancel,
     ImportSubscription { name: String, url: String },
     EditSubscription(usize),
     SaveSubscription { index: Option<usize>, text: String },
@@ -46,6 +54,7 @@ pub enum Command {
     Preview,
     EditTemplate(Template),
     EditSettings,
+    EditConfigSource,
     EditorFinished,
     EditorFailed(String),
     ToggleLan,
@@ -71,9 +80,11 @@ pub enum TunOption {
 }
 
 pub enum Event {
-    Snapshot(Snapshot),
+    Snapshot(Box<Snapshot>),
+    Failure(crate::diagnostic::Diagnostic),
     Notice(Result<String, String>),
     Busy(Option<&'static str>),
+    QuickImport(QuickImportState),
     SubscriptionImported {
         name: String,
         message: String,
@@ -94,6 +105,7 @@ pub struct Snapshot {
     pub profiles: Vec<ProfileSummary>,
     pub active_profile: Option<String>,
     pub has_config: bool,
+    pub native_source: Option<PathBuf>,
     pub data_dir: String,
     pub mixed_port: u16,
     pub api_port: u16,
@@ -109,6 +121,9 @@ pub struct Snapshot {
     pub github_mirror: bool,
     pub network: NetworkSettings,
     pub privacy_mask: bool,
+    pub kernel_available: bool,
+    pub quick_pending: bool,
+    pub quick_target: String,
 }
 
 pub struct SubscriptionSummary {
@@ -147,6 +162,7 @@ struct Manager {
     refresh_times: HashMap<String, Instant>,
     pending: HashMap<String, PendingFetch>,
     next_fetch: u64,
+    quick_import: QuickImport,
 }
 
 #[derive(Clone, Copy)]
@@ -157,7 +173,7 @@ enum Editing {
 
 struct SubscriptionFetch {
     kind: FetchKind,
-    result: Result<Subscription>,
+    result: Result<(Subscription, Option<String>)>,
 }
 
 enum FetchCompletion {
@@ -167,6 +183,7 @@ enum FetchCompletion {
 }
 
 enum FetchKind {
+    Quick(QuickImportRequest),
     Import { name: String, auto_prefix: bool },
     Existing { name: String, pending: PendingFetch },
 }
@@ -194,21 +211,29 @@ pub async fn run(
     attached: Option<Rendered>,
     mut restored: mpsc::UnboundedReceiver<Rendered>,
 ) -> Result<()> {
-    resolve_kernel_version(&mut settings).await;
+    let kernel_available = resolve_kernel_version(&mut settings).await;
+    let writable = external_service().await == ExternalService::Inactive;
     let directories = settings.clone();
     let (store_path, store, library, profiles, selected) = background(move || {
         let store_path = directories.data_dir.join("subscriptions.json");
         let store = Store::load(&store_path)?;
         let library = Library::new(&directories.data_dir);
-        library.init()?;
-        std::fs::create_dir_all(directories.data_dir.join("logs"))?;
-        let mut profiles = library.list()?;
+        if writable {
+            library.init()?;
+            std::fs::create_dir_all(directories.data_dir.join("logs"))?;
+        }
+        let mut profiles = if writable || library.profiles.try_exists()? {
+            library.list()?
+        } else {
+            Vec::new()
+        };
         let mut selected = if directories.explicit_config {
             None
         } else {
             library.active()?
         };
-        if selected.is_none()
+        if writable
+            && selected.is_none()
             && !directories.config_path.try_exists()?
             && profiles.is_empty()
             && !directories.explicit_config
@@ -240,18 +265,22 @@ pub async fn run(
         refresh_times: HashMap::new(),
         pending: HashMap::new(),
         next_fetch: 0,
+        quick_import: QuickImport::new(kernel_available),
     };
     if let Ok(rendered) = restored.try_recv() {
         let rendered = newest_config(rendered, &mut restored);
         if let Err(error) = manager.configuration_restored(rendered).await {
             manager.notice(Err(error)).await;
         }
-    } else if let Some(name) = selected {
+    } else if writable && let Some(name) = selected {
         match manager.profiles.iter().position(|item| item.name == name) {
             Some(_) if manager.rendered.is_some() => manager.active = Some(name),
+            Some(_) if !manager.quick_import.kernel_available => {}
             Some(index) => {
                 if let Err(error) = manager.activate(index).await {
-                    manager.notice(Err(error)).await;
+                    manager
+                        .report_failure("Load profile", Some(name), error)
+                        .await;
                 }
             }
             None => {
@@ -293,9 +322,23 @@ pub async fn run(
                 if activity.is_some() {
                     manager.send(Event::Busy(activity)).await;
                 }
+                let profile = match &request {
+                    Command::ActivateProfile(index) => manager.profiles.get(*index).map(|entry| entry.name.clone()),
+                    _ => None,
+                };
+                let operation = match &request {
+                    Command::ActivateProfile(_) => Some("Apply profile"),
+                    Command::EditorFinished => Some("Reload configuration"),
+                    Command::InstallUpdate => Some("Install kernel"),
+                    Command::Rollback => Some("Rollback"),
+                    Command::ToggleLan | Command::ToggleTun | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Update network"),
+                    _ => None,
+                };
                 match manager.dispatch(request).await {
                     Ok(Some(message)) => manager.notice(Ok(message)).await,
-                    Err(error) => manager.notice(Err(error)).await,
+                    Err(error) => if let Some(operation) = operation {
+                        manager.report_failure(operation,profile,error).await;
+                    } else {manager.notice(Err(error)).await},
                     Ok(None) => {}
                 }
                 manager.snapshot().await;
@@ -331,7 +374,11 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
-                for index in manager.store.due(unix_now()) {
+                let due = manager.store.due(unix_now());
+                if !due.is_empty() && external_service().await != ExternalService::Inactive {
+                    continue;
+                }
+                for index in due {
                     if manager.fetches.len() >= 4 {
                         break;
                     }
@@ -354,7 +401,44 @@ pub async fn run(
 
 impl Manager {
     async fn dispatch(&mut self, request: Command) -> Result<Option<String>> {
+        if !matches!(
+            &request,
+            Command::Preview
+                | Command::Diagnose
+                | Command::ExportDiagnostic(_)
+                | Command::ExportLogs(_)
+                | Command::TogglePrivacy
+                | Command::CheckUpdate
+        ) && external_service().await != ExternalService::Inactive
+        {
+            let error =
+                anyhow::anyhow!("An external sing-box service is active or its state is unknown");
+            if matches!(
+                &request,
+                Command::QuickImport { .. } | Command::QuickInstallKernel | Command::QuickResume
+            ) {
+                self.quick_failure("Manage kernel", error).await;
+                return Ok(None);
+            }
+            return Err(error);
+        }
         let message = match request {
+            Command::QuickImport { url, name } => {
+                self.begin_quick_import(url, name).await;
+                return Ok(None);
+            }
+            Command::QuickInstallKernel => {
+                self.resume_quick_import(true).await;
+                return Ok(None);
+            }
+            Command::QuickResume => {
+                self.resume_quick_import(false).await;
+                return Ok(None);
+            }
+            Command::QuickCancel => {
+                self.cancel_quick_import().await?;
+                return Ok(None);
+            }
             Command::ImportSubscription { name, url } => {
                 self.import_subscription(name, url)?;
                 return Ok(None);
@@ -463,6 +547,20 @@ impl Manager {
                 .await;
                 return Ok(None);
             }
+            Command::EditConfigSource => {
+                let source = self.settings.config_path.clone();
+                ensure!(
+                    self.active.is_none()
+                        && !source.starts_with(&self.settings.runtime_dir)
+                        && tokio::fs::symlink_metadata(&source).await?.is_file()
+                        && !tokio::fs::canonicalize(&source).await?.starts_with(
+                            tokio::fs::canonicalize(&self.settings.runtime_dir).await?
+                        ),
+                    "Open the original configuration, not the generated runtime copy"
+                );
+                self.edit(source, Editing::Config).await;
+                return Ok(None);
+            }
             Command::EditSettings => {
                 self.edit(self.settings.settings_path.clone(), Editing::Settings)
                     .await;
@@ -569,72 +667,76 @@ impl Manager {
                 format!("Latest stable: {}", release.version)
             }
             Command::InstallUpdate => {
-                let release = self.check_kernel_release().await?.clone();
-                let directory = self.settings.data_dir.join("bin");
-                let path = release.install_path(&directory);
-                let path = if self.settings.sing_box.as_deref() == Some(path.as_path())
-                    && tokio::fs::try_exists(&path).await?
-                {
-                    path
-                } else {
-                    let mirror = self.settings.preferences.github_mirror;
-                    let source = if mirror { " via v4.gh-proxy.org" } else { "" };
-                    self.notice(Ok(format!(
-                        "Downloading sing-box {}{source}…",
-                        release.version
-                    )))
-                    .await;
-                    platform::install(
-                        &release,
-                        &directory,
-                        self.settings.preferences.download_proxy.as_deref(),
-                        mirror,
-                    )
-                    .await?
-                };
-                let version = core::executable_version(Some(&path)).await?;
+                if !self.quick_import.kernel_available && self.quick_pending().await {
+                    self.resume_quick_import(true).await;
+                    return Ok(None);
+                }
+                let (path, version) = self.download_kernel().await?;
                 let mut next = self.settings.clone();
                 next.preferences.kernel_version = crate::config::KernelVersion::parse(&version);
-                let initial_profile = self.initial_kernel_profile(&next).await?;
+                next.sing_box = Some(path.clone());
+                let (store, promoted) = self.validated_pending_store(&next).await;
+                if !promoted
+                    && self.rendered.is_none()
+                    && !tokio::fs::try_exists(&self.settings.config_path).await?
+                    && self
+                        .store
+                        .subscriptions
+                        .iter()
+                        .any(|source| source.needs_validation)
+                    && !self
+                        .store
+                        .subscriptions
+                        .iter()
+                        .any(|source| source.enabled && !source.needs_validation)
+                    && self.store.local_nodes.is_empty()
+                {
+                    self.set_available_kernel(path, &version).await?;
+                    return Ok(Some(
+                        "Kernel installed. Resolve the pending subscription errors before starting"
+                            .into(),
+                    ));
+                }
+                let profile = self
+                    .profile_for_installed_kernel(&next, Arc::clone(&store), promoted)
+                    .await?;
                 let settings = self.settings.clone();
                 let next_path = path.clone();
-                let initial_name = initial_profile.as_ref().map(|(name, _)| name.clone());
+                let profile_name = profile.as_ref().map(|(name, _)| name.clone());
+                let candidate = Arc::clone(&store);
+                let store_path = self.store_path.clone();
                 let updates = background(move || {
                     let mut updates = vec![file_update(settings.kernel_update(&next_path)?)];
-                    if let Some(name) = initial_name {
+                    if let Some(name) = profile_name {
                         let library = Library::new(&settings.data_dir);
                         updates.push(file_update(library.selection_update(Some(&name))?));
+                    }
+                    if promoted {
+                        updates.push(store_update(store_path, &candidate)?);
                     }
                     Ok(updates)
                 })
                 .await?;
-                self.notice(Ok(format!("Starting sing-box {}…", release.version)))
-                    .await;
+                self.notice(Ok(format!("Starting {version}…"))).await;
                 let (reply, result) = oneshot::channel();
                 self.requests
                     .send(core::Command::ActivateExecutable {
                         path: path.clone(),
-                        config: initial_profile.as_ref().map(|(_, config)| config.clone()),
+                        config: profile.as_ref().map(|(_, config)| config.clone()),
                         updates,
                         reply,
                     })
                     .await?;
                 result.await.context("Kernel controller disconnected")??;
 
-                next.sing_box = Some(path);
                 self.settings = next;
-                if let Some((name, config)) = initial_profile {
+                self.quick_import.kernel_available = true;
+                if let Some((name, config)) = profile {
                     self.active = Some(name);
                     self.rendered = Some(Arc::new(config));
                 }
-                if self.promote_pending().await && self.active.is_some() {
-                    let rendered = self.render_active().await?;
-                    self.apply(rendered, Vec::new()).await?;
-                }
-                format!(
-                    "Kernel installed and running (sing-box {})",
-                    release.version
-                )
+                self.store = store;
+                format!("Kernel installed and running ({version})")
             }
             Command::Rollback => {
                 let (reply, result) = oneshot::channel();
@@ -706,9 +808,38 @@ impl Manager {
         Ok(self.release.insert(release))
     }
 
+    async fn download_kernel(&mut self) -> Result<(PathBuf, String)> {
+        let release = self.check_kernel_release().await?.clone();
+        let directory = self.settings.data_dir.join("bin");
+        let path = release.install_path(&directory);
+        let path = if self.settings.sing_box.as_deref() == Some(path.as_path())
+            && tokio::fs::try_exists(&path).await?
+        {
+            path
+        } else {
+            let mirror = self.settings.preferences.github_mirror;
+            let source = if mirror { " via v4.gh-proxy.org" } else { "" };
+            self.notice(Ok(format!(
+                "Downloading sing-box {}{source}…",
+                release.version
+            )))
+            .await;
+            platform::install(
+                &release,
+                &directory,
+                self.settings.preferences.download_proxy.as_deref(),
+                mirror,
+            )
+            .await?
+        };
+        let version = core::executable_version(Some(&path)).await?;
+        Ok((path, version))
+    }
+
     async fn initial_kernel_profile(
         &mut self,
         settings: &Settings,
+        store: Arc<Store>,
     ) -> Result<Option<(String, Rendered)>> {
         if self.active.is_some()
             || self.settings.explicit_config
@@ -718,7 +849,6 @@ impl Manager {
         }
 
         let settings = settings.clone();
-        let store = Arc::clone(&self.store);
         let (profiles, initial) = background(move || {
             let library = Library::new(&settings.data_dir);
             let mut profiles = library.list()?;
@@ -738,6 +868,30 @@ impl Manager {
         .await?;
         self.profiles = profiles;
         Ok(Some(initial))
+    }
+
+    async fn profile_for_installed_kernel(
+        &mut self,
+        settings: &Settings,
+        store: Arc<Store>,
+        promoted: bool,
+    ) -> Result<Option<(String, Rendered)>> {
+        if promoted
+            && let Some(entry) = self.active_entry()?
+            && entry.read()?.raw_config.is_none()
+        {
+            let entry = Entry {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+            };
+            let settings = settings.clone();
+            return background(move || {
+                let rendered = render_entry(&settings, &store, Some(&entry))?;
+                Ok(Some((entry.name, rendered)))
+            })
+            .await;
+        }
+        self.initial_kernel_profile(settings, store).await
     }
 
     async fn persist(&mut self, updated: Arc<Store>) -> Result<()> {
@@ -877,19 +1031,24 @@ impl Manager {
                 subscriptions: vec![source],
                 ..Store::default()
             };
-            let result = candidate
-                .refresh(
-                    0,
-                    bootstrap.as_deref(),
-                    core::diagnostic_mixed_proxy(&runtime),
-                )
-                .await
-                .and_then(|()| {
-                    candidate
-                        .subscriptions
-                        .pop()
-                        .context("Fetched subscription is missing")
-                });
+            let mixed = core::diagnostic_mixed_proxy(&runtime);
+            let fetched = if matches!(&kind, FetchKind::Quick(_)) {
+                candidate
+                    .refresh_with_title(0, bootstrap.as_deref(), mixed)
+                    .await
+            } else {
+                candidate
+                    .refresh(0, bootstrap.as_deref(), mixed)
+                    .await
+                    .map(|()| None)
+            };
+            let result = fetched.and_then(|title| {
+                let subscription = candidate
+                    .subscriptions
+                    .pop()
+                    .context("Fetched subscription is missing")?;
+                Ok((subscription, title))
+            });
             SubscriptionFetch { kind, result }
         });
         Ok(())
@@ -905,9 +1064,32 @@ impl Manager {
     }
 
     async fn complete_fetch(&mut self, fetch: SubscriptionFetch) -> Result<FetchCompletion> {
+        if external_service().await != ExternalService::Inactive {
+            match fetch.kind {
+                FetchKind::Quick(request) => {
+                    self.complete_quick_fetch(
+                        request,
+                        Err(anyhow::anyhow!("External service changed while fetching")),
+                    )
+                    .await
+                }
+                FetchKind::Existing { name, pending }
+                    if self.pending.get(&name) == Some(&pending) =>
+                {
+                    self.pending.remove(&name);
+                }
+                _ => {}
+            }
+            return Ok(FetchCompletion::Superseded);
+        }
         let subscription = match fetch.kind {
+            FetchKind::Quick(request) => {
+                self.complete_quick_fetch(request, fetch.result).await;
+                return Ok(FetchCompletion::Superseded);
+            }
             FetchKind::Import { name, auto_prefix } => {
-                let result = async { self.complete_import(fetch.result?, auto_prefix).await }.await;
+                let result =
+                    async { self.complete_import(fetch.result?.0, auto_prefix).await }.await;
                 let message =
                     result.with_context(|| format!("Could not import subscription {name}"))?;
                 return Ok(FetchCompletion::Imported { name, message });
@@ -927,7 +1109,8 @@ impl Manager {
                 };
                 let candidate = fetch
                     .result
-                    .with_context(|| format!("Could not update subscription {name}"))?;
+                    .with_context(|| format!("Could not update subscription {name}"))?
+                    .0;
                 (index, candidate, pending.editing)
             }
         };
@@ -986,34 +1169,32 @@ impl Manager {
 
     async fn check_and_save(
         &mut self,
-        mut store: Store,
+        store: Store,
         index: usize,
         allow_pending: bool,
     ) -> Result<bool> {
-        let executable = self.settings.sing_box.clone();
-        let available =
-            executable.is_some() || background(|| Ok(which::which("sing-box").is_ok())).await?;
+        let available = self.quick_import.kernel_available;
+        let store = self
+            .checked_store(store, index, allow_pending, &self.settings, available)
+            .await?;
+        self.persist(store).await?;
+        Ok(!available)
+    }
+
+    async fn checked_store(
+        &self,
+        mut store: Store,
+        index: usize,
+        allow_pending: bool,
+        settings: &Settings,
+        available: bool,
+    ) -> Result<Arc<Store>> {
+        let executable = settings.sing_box.clone();
         let active_profile = self.active_entry()?.map(|entry| entry.name.clone());
-        let settings = self.settings.clone();
+        let settings = settings.clone();
         let (store, rendered) = background(move || {
             let library = Library::new(&settings.data_dir);
-            let template = |kind: Template| -> Result<serde_json::Value> {
-                let file = kind.filename();
-                let bytes = std::fs::read(library.templates.join(file))
-                    .with_context(|| format!("Reading {file}"))?;
-                crate::config::parse_native_json(&bytes).with_context(|| format!("Reading {file}"))
-            };
-            let mut dns = template(Template::Dns)?;
-            if let Some(dns) = dns.as_object_mut() {
-                // Rules govern routing in the finished profile. The isolated
-                // check needs the original DNS server definitions and tags.
-                dns.remove("rules");
-                dns.remove("rule_set");
-            }
-            let resolver = template(Template::Routing)?
-                .get("default_domain_resolver")
-                .cloned();
-            let probe = store.probe_config(index, &library.templates, dns, resolver)?;
+            let probe = subscription_probe(&library, &store, index)?;
             store.subscriptions[index].needs_validation = !available;
             let active = if available && let Some(name) = active_profile {
                 let entry = library
@@ -1046,27 +1227,30 @@ impl Manager {
             self.preflight_subscription(executable.as_deref(), &rendered.0, rendered.1.as_ref())
                 .await?;
         }
-        self.persist(store).await?;
-        Ok(!available)
+        Ok(store)
     }
 
-    async fn promote_pending(&mut self) -> bool {
+    async fn validated_pending_store(&self, settings: &Settings) -> (Arc<Store>, bool) {
+        let mut store = Arc::clone(&self.store);
         let mut promoted = false;
-        for index in 0..self.store.subscriptions.len() {
-            if !self.store.subscriptions[index].needs_validation {
+        for index in 0..store.subscriptions.len() {
+            if !store.subscriptions[index].needs_validation {
                 continue;
             }
-            let store = Arc::clone(&self.store);
+            let current = Arc::clone(&store);
             let result = async {
-                let updated = background(move || Ok((*store).clone())).await?;
-                self.check_and_save(updated, index, false).await?;
-                Ok::<_, anyhow::Error>(())
+                let updated = background(move || Ok((*current).clone())).await?;
+                self.checked_store(updated, index, false, settings, true)
+                    .await
             }
             .await;
             match result {
-                Ok(()) => promoted = true,
+                Ok(updated) => {
+                    store = updated;
+                    promoted = true;
+                }
                 Err(error) => {
-                    let name = self.store.subscriptions[index].name.clone();
+                    let name = &store.subscriptions[index].name;
                     self.notice(Err(
                         error.context(format!("Could not validate subscription {name}"))
                     ))
@@ -1074,7 +1258,16 @@ impl Manager {
                 }
             }
         }
-        promoted
+        (store, promoted)
+    }
+
+    async fn promote_pending(&mut self) {
+        if self.quick_import.kernel_available {
+            let (store, promoted) = self.validated_pending_store(&self.settings).await;
+            if promoted && let Err(error) = self.persist(store).await {
+                self.notice(Err(error)).await;
+            }
+        }
     }
 
     async fn preflight_subscription(
@@ -1231,7 +1424,8 @@ impl Manager {
     async fn configuration_restored(&mut self, rendered: Rendered) -> Result<()> {
         self.rendered = Some(Arc::new(rendered));
         let mut settings = self.settings.clone();
-        let (settings, active) = background(move || {
+        let store_path = self.store_path.clone();
+        let (settings, active, store, entries) = background(move || {
             let explicit = settings
                 .explicit_config
                 .then(|| settings.config_path.clone());
@@ -1248,17 +1442,25 @@ impl Manager {
                 }
                 library.active()?
             };
-            Ok((settings, active))
+            let library = Library::new(&settings.data_dir);
+            let entries = if library.profiles.try_exists()? {
+                library.list()?
+            } else {
+                Vec::new()
+            };
+            Ok((settings, active, Store::load(&store_path)?, entries))
         })
         .await?;
         let previous = runtime_options(&self.settings);
         let mut settings = settings;
         if settings.sing_box != self.settings.sing_box {
-            resolve_kernel_version(&mut settings).await;
+            self.quick_import.kernel_available = resolve_kernel_version(&mut settings).await;
         }
         let updated = runtime_options(&settings);
         self.active = active;
         self.settings = settings;
+        self.store = Arc::new(store);
+        self.profiles = entries;
         if previous.delay_url != updated.delay_url || previous.refresh != updated.refresh {
             self.runtime
                 .send(clash_api::Command::Configure(updated))
@@ -1283,7 +1485,7 @@ impl Manager {
             if let Some(path) = &settings.sing_box {
                 core::verify_kernel(path).await?;
             }
-            resolve_kernel_version(&mut settings).await;
+            self.quick_import.kernel_available = resolve_kernel_version(&mut settings).await;
             self.requests
                 .send(core::Command::SetExecutable(settings.sing_box.clone()))
                 .await?;
@@ -1400,10 +1602,16 @@ impl Manager {
         })
         .await
         .unwrap_or_default();
-        self.send(Event::Snapshot(Snapshot {
+        self.send(Event::Snapshot(Box::new(Snapshot {
             subscriptions,
             profiles,
             active_profile: self.active.clone(),
+            native_source: (self.active.is_none()
+                && !self
+                    .settings
+                    .config_path
+                    .starts_with(&self.settings.runtime_dir))
+            .then(|| self.settings.config_path.clone()),
             has_config: self.rendered.is_some()
                 || tokio::fs::metadata(&self.settings.config_path)
                     .await
@@ -1440,12 +1648,27 @@ impl Manager {
             github_mirror: preferences.github_mirror,
             network,
             privacy_mask: preferences.privacy_mask,
-        }))
+            kernel_available: self.quick_import.kernel_available,
+            quick_pending: self.quick_pending().await,
+            quick_target: self.quick_target().await,
+        })))
         .await;
     }
 
     async fn send(&self, event: Event) {
         let _ = self.events.send(event).await;
+    }
+
+    async fn report_failure(
+        &self,
+        operation: &'static str,
+        profile: Option<String>,
+        error: anyhow::Error,
+    ) {
+        let message = self.record_notice("ERROR", format!("{error:#}")).await;
+        let mut diagnostic = crate::diagnostic::Diagnostic::new(operation, "Apply", &message);
+        diagnostic.profile = profile;
+        self.send(Event::Failure(diagnostic)).await;
     }
 
     async fn notice(&self, result: Result<String>) {
@@ -1465,6 +1688,7 @@ impl Manager {
         options.mode(0o600);
         if let Ok(mut log) = options.open(path).await {
             let _ = log.write_all(format!("{level} {text}\n").as_bytes()).await;
+            let _ = log.flush().await;
         }
         text
     }
@@ -1534,6 +1758,12 @@ fn file_update((path, bytes): (PathBuf, Vec<u8>)) -> core::FileUpdate {
     }
 }
 
+fn store_update(path: PathBuf, store: &Store) -> Result<core::FileUpdate> {
+    let mut bytes = serde_json::to_vec_pretty(store)?;
+    bytes.push(b'\n');
+    Ok(file_update((path, bytes)))
+}
+
 fn render_entry(settings: &Settings, store: &Store, entry: Option<&Entry>) -> Result<Rendered> {
     match entry {
         Some(entry) => Library::new(&settings.data_dir).render(entry, &settings.preferences, store),
@@ -1561,11 +1791,33 @@ fn render_update(
     }
 }
 
-async fn resolve_kernel_version(settings: &mut Settings) {
-    settings.preferences.kernel_version = core::executable_version(settings.sing_box.as_deref())
+async fn resolve_kernel_version(settings: &mut Settings) -> bool {
+    let version = core::executable_version(settings.sing_box.as_deref())
         .await
-        .ok()
-        .and_then(|output| crate::config::KernelVersion::parse(&output));
+        .ok();
+    settings.preferences.kernel_version = version
+        .as_deref()
+        .and_then(crate::config::KernelVersion::parse);
+    version.is_some()
+}
+
+fn subscription_probe(library: &Library, store: &Store, index: usize) -> Result<Rendered> {
+    let template = |kind: Template| -> Result<serde_json::Value> {
+        let path = library.templates.join(kind.filename());
+        let bytes = std::fs::read(&path).with_context(|| format!("Reading {}", path.display()))?;
+        crate::config::parse_native_json(&bytes)
+            .with_context(|| format!("Reading {}", path.display()))
+    };
+    let mut dns = template(Template::Dns)?;
+    if let Some(dns) = dns.as_object_mut() {
+        // The node probe needs DNS servers and tags but no routing rules.
+        dns.remove("rules");
+        dns.remove("rule_set");
+    }
+    let resolver = template(Template::Routing)?
+        .get("default_domain_resolver")
+        .cloned();
+    store.probe_config(index, &library.templates, dns, resolver)
 }
 
 fn runtime_config(settings: &Settings) -> bool {
@@ -2012,6 +2264,7 @@ mod tests {
             refresh_times: HashMap::new(),
             pending: HashMap::from([(source.name.clone(), pending)]),
             next_fetch: 5,
+            quick_import: QuickImport::new(false),
         };
         let stale = SubscriptionFetch {
             kind: FetchKind::Existing {
@@ -2021,10 +2274,13 @@ mod tests {
                     editing: false,
                 },
             },
-            result: Ok(Subscription {
-                nodes: vec![serde_json::json!({"type":"direct","tag":"obsolete"})],
-                ..source.clone()
-            }),
+            result: Ok((
+                Subscription {
+                    nodes: vec![serde_json::json!({"type":"direct","tag":"obsolete"})],
+                    ..source.clone()
+                },
+                None,
+            )),
         };
         assert!(matches!(
             manager.complete_fetch(stale).await?,
@@ -2043,7 +2299,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn check_fixture(directory: &Path) -> Result<PathBuf> {
+    pub(super) fn check_fixture(directory: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let path = directory.join("sing-box");
         std::fs::write(

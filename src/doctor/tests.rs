@@ -9,6 +9,35 @@ use super::*;
 use crate::config::{Cli, CliCommand};
 use clap::Parser;
 
+#[test]
+fn external_runtime_reports_read_only_and_service_commands() {
+    let mut report = Report::default();
+    report_ownership(
+        &mut report,
+        RuntimeOwnership::ExternalService { main_pid: Some(42) },
+    );
+    let text = report.to_string();
+    assert!(text.contains("External Service · boxtui-core.service · PID 42 · read-only"));
+    assert!(text.contains("systemctl status boxtui-core.service"));
+    assert!(text.contains("journalctl -u boxtui-core.service"));
+    assert!(!text.contains("start the core with s"));
+}
+
+#[test]
+fn conflicting_runtime_reports_both_owners() {
+    let mut report = Report::default();
+    report_ownership(
+        &mut report,
+        RuntimeOwnership::Conflict {
+            managed_pid: Some(32),
+            service_pid: Some(42),
+        },
+    );
+    let text = report.to_string();
+    assert!(text.contains("managed PID 32 and boxtui-core.service · PID 42"));
+    assert!(text.contains("lifecycle controls unavailable"));
+}
+
 #[derive(Default)]
 struct Mock {
     system: Cell<Option<System>>,

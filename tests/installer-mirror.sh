@@ -89,6 +89,16 @@ run_installer mirror-ok --mirror
 assert_calls 'via v4.gh-proxy.org' "$root/latest" "$checksum" "$mirror"
 cmp "$work/$package/boxtui" "$case_dir/install/boxtui"
 [ -f "$case_dir/home/.config/boxtui/path.sh" ]
+manifest=$case_dir/home/.config/boxtui/install.manifest
+[ "$(sed -n '1p' "$manifest")" = boxtui-install-v1 ]
+[ "$(sed -n '2p' "$manifest")" = "$case_dir/install/boxtui" ]
+[ "$(sed -n '3p' "$manifest")" = mirror=1 ]
+grep -Fxq "$case_dir/home/.profile" "$manifest"
+grep -Fqx '# boxtui PATH >>>' "$case_dir/home/.profile"
+grep -Fqx '# <<< boxtui PATH' "$case_dir/home/.profile"
+grep -Fq 'Start now:' "$case_dir/output"
+run_installer mirror-ok --mirror
+[ "$(grep -cFx '# boxtui PATH >>>' "$case_dir/home/.profile")" -eq 1 ]
 
 for mode in mirror-network mirror-corrupt; do
     run_installer "$mode" --mirror --version "$version"

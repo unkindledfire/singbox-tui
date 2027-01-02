@@ -46,8 +46,9 @@ docdir=$stage/usr/share/doc/boxtui
 install -D -m 0755 "$binary" "$stage/usr/bin/boxtui"
 install -D -m 0644 "$docs/README.md" "$docdir/README.md"
 install -D -m 0644 "$docs/LICENSE" "$docdir/copyright"
-install -D -m 0644 "$docs/assets/dashboard.png" "$docdir/assets/dashboard.png"
-install -D -m 0644 "$docs/assets/proxies.png" "$docdir/assets/proxies.png"
+for screen in dashboard proxies quick-import diagnostics; do
+    install -D -m 0644 "$docs/assets/$screen.png" "$docdir/assets/$screen.png"
+done
 
 if [[ -d "$docs/packaging/systemd" ]]; then
     install -D -m 0755 "$docs/packaging/systemd/install-service.sh" "$docdir/systemd/install-service.sh"

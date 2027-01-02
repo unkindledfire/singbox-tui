@@ -1,7 +1,10 @@
 mod kernel;
+pub(crate) mod ownership;
 mod process;
 mod readiness;
 mod transaction;
+#[cfg(target_os = "linux")]
+pub(crate) mod uninstall;
 
 #[cfg(target_os = "linux")]
 pub(crate) use readiness::{proc_socket_inodes, proc_tcp_listeners};
@@ -44,6 +47,7 @@ pub enum Command {
     Start,
     Stop,
     Restart,
+    ApplyAndStart(Rendered, Vec<FileUpdate>, oneshot::Sender<Result<()>>),
     ApplyTransaction(Rendered, Vec<FileUpdate>, oneshot::Sender<Result<()>>),
     Rollback(oneshot::Sender<Result<()>>),
     SetExecutable(Option<std::path::PathBuf>),
@@ -93,12 +97,18 @@ pub enum NoticeLevel {
 
 #[derive(Debug)]
 pub enum Event {
+    DetachAvailable(bool),
+    Access {
+        mixed: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+        tun: bool,
+    },
     Version(String),
     State(KernelState),
     Memory(Option<u64>),
     CheckingConfig(bool),
     Log(LogStream, String),
     Notice(NoticeLevel, String),
+    Failure(crate::diagnostic::Diagnostic),
 }
 
 pub async fn verify_kernel(path: &Path) -> Result<()> {
@@ -305,7 +315,7 @@ struct Supervisor {
     last_applied: Option<Rendered>,
     recovery: Option<(Instant, Previous)>,
     config_restored: Option<mpsc::UnboundedSender<Rendered>>,
-    management_paths: [PathBuf; 3],
+    management_paths: [PathBuf; 4],
     #[cfg(target_os = "linux")]
     state_dir: Option<PathBuf>,
 }
@@ -445,6 +455,13 @@ impl Supervisor {
                     }
                 }
                 command = commands.recv() => {
+                    // The service may have changed since the last UI refresh.
+                    if matches!(command, Some(Command::Start | Command::Restart | Command::Stop))
+                        && ownership::external_service().await != ownership::ExternalService::Inactive
+                    {
+                        self.notice(NoticeLevel::Warning,"Service control unavailable · F2 Doctor").await;
+                        continue;
+                    }
                     match command {
                         Some(Command::Stop) => {
                             self.cancel_validation(&mut preparation).await;
@@ -456,6 +473,11 @@ impl Supervisor {
                                 }
                                 Err(error) => self.fail(error).await,
                             }
+                        }
+                        Some(Command::ApplyAndStart(rendered, updates, response)) => {
+                            self.cancel_validation(&mut preparation).await;
+                            let result = self.apply_with_launch(Arc::make_mut(&mut input), rendered, updates, true).await;
+                            let _ = response.send(result);
                         }
                         Some(Command::ApplyTransaction(rendered, updates, response)) => {
                             self.cancel_validation(&mut preparation).await;
@@ -585,13 +607,14 @@ impl Supervisor {
                 if self.running.is_none()
                     && input.config == input.runtime.join("config.json")
                     && let Ok(previous) = Previous::load(&input.runtime).await
-                    && self.restore_previous(input, previous, true).await.is_ok()
                 {
-                    self.notice(
-                        NoticeLevel::Warning,
-                        format!("{error:#} · Previous configuration restored"),
-                    )
-                    .await;
+                    let detail = match self.restore_previous(input, previous, true).await {
+                        Ok(()) => format!("{error:#} · Previous configuration restored"),
+                        Err(rollback) => {
+                            format!("{error:#}\nConfiguration rollback failed: {rollback:#}")
+                        }
+                    };
+                    self.validation_failed(intent, detail).await;
                 } else {
                     self.validation_failed(intent, format!("{error:#}")).await;
                 }
@@ -624,9 +647,13 @@ impl Supervisor {
             )
             .await;
         }
-        result
-            .prepared
-            .with_context(|| format!("sing-box check failed ({}) · 6 Logs", result.output.status))
+        result.prepared.with_context(|| {
+            let detail = result
+                .output
+                .failure_summary()
+                .unwrap_or("No diagnostic output");
+            format!("sing-box check failed ({})\n{detail}", result.output.status)
+        })
     }
 
     async fn activate_executable(
@@ -676,6 +703,36 @@ impl Supervisor {
         self.running = Some(running);
         let _ = self.runtime.send(endpoint).await;
         self.emit(Event::State(state)).await;
+        self.publish_access().await;
+    }
+
+    async fn publish_access(&self) {
+        let Some(running) = &self.running else { return };
+        #[cfg(target_os = "linux")]
+        let can_detach = running.saved.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let can_detach = false;
+        self.emit(Event::DetachAvailable(can_detach)).await;
+        let Ok(rendered) = running.config.rendered().await else {
+            return;
+        };
+        let Some(config) = kernel::read_native_json(&rendered.bytes) else {
+            return;
+        };
+        let tun = config["inbounds"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|i| i["type"] == "tun"));
+        #[cfg(target_os = "linux")]
+        let mixed = {
+            let pid = running.process.id();
+            tokio::task::spawn_blocking(move || readiness::access_addresses(pid, &config))
+                .await
+                .ok()
+                .flatten()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mixed = None;
+        self.emit(Event::Access { mixed, tun }).await;
     }
 
     async fn register(&self, running: &mut Running) -> Result<()> {
@@ -694,6 +751,17 @@ impl Supervisor {
         rendered: Rendered,
         updates: Vec<FileUpdate>,
     ) -> Result<()> {
+        self.apply_with_launch(input, rendered, updates, self.running.is_some())
+            .await
+    }
+
+    async fn apply_with_launch(
+        &mut self,
+        input: &mut Input,
+        rendered: Rendered,
+        updates: Vec<FileUpdate>,
+        launch: bool,
+    ) -> Result<()> {
         let prepared = self.checked(input, &rendered).await?;
         self.apply_prepared(
             input,
@@ -703,7 +771,7 @@ impl Supervisor {
                 executable: input.executable.clone(),
                 updates,
                 save: true,
-                launch: self.running.is_some(),
+                launch,
                 hot_reload: true,
                 allow_rollback: true,
             },
@@ -797,12 +865,18 @@ impl Supervisor {
         if let Err(error) = result {
             let restored = journal.restore().await;
             if launch {
-                self.stop()
-                    .await
-                    .context("Stopping candidate sing-box after configuration failure")?;
+                self.stop().await.with_context(|| {
+                    format!("{error:#}\nConfiguration rollback failed while stopping candidate")
+                })?;
             }
-            restored.context("Restoring configuration transaction files")?;
-            Journal::finish_restore(&input.runtime).await?;
+            restored.with_context(|| {
+                format!("{error:#}\nConfiguration rollback failed while restoring files")
+            })?;
+            Journal::finish_restore(&input.runtime)
+                .await
+                .with_context(|| {
+                    format!("{error:#}\nConfiguration rollback failed while finalizing journal")
+                })?;
             if launch
                 && was_running
                 && let Some(previous) = previous
@@ -852,6 +926,7 @@ impl Supervisor {
         if launch && let Some(running) = &self.running {
             let _ = self.runtime.send(readiness.endpoint()).await;
             self.emit(Event::State(running.state())).await;
+            self.publish_access().await;
         }
         Ok(())
     }
@@ -939,7 +1014,17 @@ impl Supervisor {
         if self.running.is_none() && !matches!(intent, Intent::Check) {
             self.emit(Event::State(KernelState::Failed)).await;
         }
-        self.notice(NoticeLevel::Error, message).await;
+        let operation = match intent {
+            Intent::Check => "Validate configuration",
+            Intent::Start => "Start kernel",
+            Intent::Restart => "Restart kernel",
+        };
+        self.emit(Event::Failure(crate::diagnostic::Diagnostic::new(
+            operation,
+            "Configuration",
+            &message,
+        )))
+        .await;
     }
 
     async fn poll_running(&mut self, input: &mut Input) {
@@ -979,8 +1064,8 @@ impl Supervisor {
                 {
                     match self.restore_previous(input, previous, true).await {
                         Ok(()) => {
-                            self.notice(
-                                NoticeLevel::Warning,
+                            self.validation_failed(
+                                Intent::Start,
                                 format!("{error} · Previous configuration restored"),
                             )
                             .await
@@ -1029,7 +1114,12 @@ impl Supervisor {
 
     async fn fail(&self, error: anyhow::Error) {
         self.emit(Event::State(KernelState::Failed)).await;
-        self.notice(NoticeLevel::Error, format!("{error:#}")).await;
+        self.emit(Event::Failure(crate::diagnostic::Diagnostic::new(
+            "Kernel",
+            "Runtime",
+            &format!("{error:#}"),
+        )))
+        .await;
     }
 
     fn diagnostics(&self, stream: LogStream, text: &str) {
@@ -1669,6 +1759,7 @@ mod update_tests {
                 dir.join("settings.toml"),
                 dir.join("profiles/.active.toml"),
                 dir.join(RAW_OVERLAY_BASE),
+                dir.join("subscriptions.json"),
             ],
             #[cfg(target_os = "linux")]
             state_dir: None,
@@ -1705,6 +1796,12 @@ mod update_tests {
                 loop {
                     match activity.recv().await.unwrap() {
                         Event::CheckingConfig(false) => break,
+                        Event::Failure(diagnostic) => {
+                            assert_eq!(diagnostic.operation, "Validate configuration");
+                            assert_eq!(diagnostic.stage, "sing-box check");
+                            result_seen |=
+                                expected.is_some_and(|label| diagnostic.details.contains(label));
+                        }
                         Event::Notice(_, message) => {
                             result_seen |= expected.is_some_and(|label| message.contains(label));
                         }
@@ -1737,6 +1834,7 @@ mod update_tests {
                 directory.join("settings.toml"),
                 directory.join("profiles/.active.toml"),
                 directory.join(RAW_OVERLAY_BASE),
+                directory.join("subscriptions.json"),
             ],
             state_dir: Some(directory.to_path_buf()),
         }
@@ -2015,6 +2113,7 @@ mod update_tests {
                 directory.path().join("settings.toml"),
                 directory.path().join("profiles/.active.toml"),
                 directory.path().join(RAW_OVERLAY_BASE),
+                directory.path().join("subscriptions.json"),
             ],
             #[cfg(target_os = "linux")]
             state_dir: None,

@@ -65,6 +65,8 @@ jobs:
             /README.md
             /assets/dashboard.png
             /assets/proxies.png
+            /assets/quick-import.png
+            /assets/diagnostics.png
             /packaging/deb/
             /packaging/systemd/
             /tests/deb-lifecycle.sh
@@ -100,7 +102,7 @@ jobs:
               "$binary" --version | grep -Fx "boxtui ${RELEASE_TAG#v}"
               mkdir -p "dist/$name/assets"
               cp "$binary" "$DOCS/LICENSE" "$DOCS/README.md" "dist/$name/"
-              cp "$DOCS/assets/dashboard.png" "$DOCS/assets/proxies.png" "dist/$name/assets/"
+              cp "$DOCS"/assets/{dashboard,proxies,quick-import,diagnostics}.png "dist/$name/assets/"
               if test -d "$DOCS/packaging/systemd"; then
                 mkdir -p "dist/$name/packaging/systemd"
                 cp "$DOCS/packaging/systemd/install-service.sh" \
@@ -161,7 +163,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#安装与升级)，或下载对应架构的压缩包。Debian 12/13 可在下载后用 `sudo apt install ./boxtui_<版本>_<架构>.deb` 安装，随后运行 `boxtui`。
+          Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#30-秒快速开始)，或下载对应架构的压缩包。Debian 12/13 可在下载后用 `sudo apt install ./boxtui_<版本>_<架构>.deb` 安装，随后运行 `boxtui`。
 
           - amd64 与 arm64 均提供 GNU/Linux 压缩包和 `.deb`。本次产物通过 Debian 12/13 的启动和包生命周期检查。
           - 使用 `sha256sum -c --ignore-missing SHA256SUMS` 校验本地下载文件。
