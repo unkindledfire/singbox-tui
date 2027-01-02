@@ -11,7 +11,7 @@ use ratatui::{
     Frame,
     buffer::CellWidth,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 
@@ -19,28 +19,62 @@ const EXITS: &[Hint] = &[("q", "Quit")];
 const GLOBAL: &[Hint] = &[(":", "Actions"), ("?", "Help")];
 
 pub(super) fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let exits = hints(EXITS, area.width.saturating_sub(9));
-    let reserved = exits.width() as u16;
-    let width = area.width.saturating_sub(reserved + 1);
+    let exits = hints(EXITS, area.width.saturating_sub(7));
+    let width = area.width.saturating_sub(exits.width() as u16 + 1);
     frame.render_widget(exits.right_aligned(), area);
     let running = matches!(app.state, KernelState::Running { .. });
-    let (mut state, color) = kernel_status(&app.state);
-    if app.read_only() {
+    let starting = matches!(app.state, KernelState::Starting);
+    let read_only = app.read_only();
+
+    let tun = if app.flow.access_known && running && !read_only {
+        Some(app.flow.tun)
+    } else if !running && !starting && !read_only {
+        Some(false)
+    } else {
+        None
+    };
+    let lan = if running && !read_only {
+        app.flow
+            .mixed
+            .map(|(bind, _)| !bind.ip().is_loopback())
+            .or(app.flow.running_lan)
+    } else if !running && !starting && !read_only {
+        Some(false)
+    } else {
+        None
+    };
+    let port = if running && !read_only {
+        app.flow
+            .mixed
+            .map(|(bind, _)| bind.port())
+            .or(app.flow.running_port)
+    } else {
+        None
+    };
+    let (mut state, mut color) = kernel_status(&app.state);
+    let short_state = if read_only {
+        color = Theme::WARN;
         state = match app.flow.owner {
             crate::core::ownership::RuntimeOwnership::ExternalService {
                 main_pid: Some(pid),
-            } => format!("boxtui-core.service PID {pid} · F4"),
+            } => {
+                format!("boxtui-core.service PID {pid} · F4")
+            }
             owner => owner.label().to_owned(),
         };
-    } else if running && area.width < 112 {
-        state = "Running".into();
-    }
-    let dot = if running { '●' } else { '○' };
-    let mut line = Line::from(vec![
-        Span::styled(" boxtui ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{dot} {state}"), color),
-    ]);
-    let data = &app.management.snapshot;
+        match app.flow.owner {
+            crate::core::ownership::RuntimeOwnership::ExternalService { .. } => "Service · F4",
+            _ => "Read-only · F4",
+        }
+    } else {
+        match app.state {
+            KernelState::Running { attached: true, .. } => "Attached",
+            KernelState::Running { .. } => "Running",
+            KernelState::Starting => "Starting",
+            KernelState::Stopped => "Stopped",
+            KernelState::Failed => "Failed",
+        }
+    };
     let progress = app.runtime.latency_status();
     let activity = app
         .checking_config
@@ -52,62 +86,13 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .runtime
         .health_label()
         .filter(|_| running && app.runtime.health != Some(Health::Online));
-    let compact = area.width < 100;
-    let mut fields = Vec::new();
-    if app.privacy_mask {
-        fields.push("Privacy".to_owned());
-    }
-    if running && let Some(mode) = app.runtime.mode {
-        fields.push(mode.to_string());
-    }
-    if data.mixed_port != 0 {
-        fields.push(format!(":{}", data.mixed_port));
-    }
-    if data.lan {
-        fields.push("LAN".into());
-    }
-    let activity = activity.map(|a| {
-        if compact && running {
-            compact_activity(a)
-        } else {
-            a
-        }
-    });
-    let message = activity.map(|a| (a, Theme::ACCENT)).or(health);
-    let free = |line: &Line<'_>| width.saturating_sub(line.width() as u16);
-    for field in fields {
-        let needed = field.cell_width() + 1 + message.map_or(0, |(text, _)| text.cell_width() + 1);
-        if free(&line) >= needed || field == "Privacy" {
-            line.push_span(Span::styled(format!(" {field}"), Theme::LABEL));
-        }
-    }
-    if let Some((text, color)) = message {
-        line.push_span(Span::styled(elide(&format!(" {text}"), free(&line)), color));
-    }
-    let mut rates = Vec::new();
-    if running && !app.runtime.stale() {
-        for (arrow, value, color) in [
-            ('↑', app.runtime.traffic.up, Theme::OK),
-            ('↓', app.runtime.traffic.down, Theme::ACCENT),
-        ] {
-            let rate = if compact {
-                let (v, u) = match value {
-                    0..1024 => (value, "B"),
-                    1024..1_048_576 => (value / 1024, "K"),
-                    _ => (value / 1_048_576, "M"),
-                };
-                format!(" {arrow}{v}{u}/s")
-            } else {
-                format!("  {arrow} {}/s", bytes(value))
-            };
-            rates.push(Span::styled(rate, color));
-        }
-    }
-    let rate_width = rates.iter().map(|s| s.width() as u16).sum::<u16>();
-    if rate_width + 4 > free(&line) {
-        rates.clear();
-    }
-    let available = free(&line).saturating_sub(if rates.is_empty() { 0 } else { rate_width });
+    let live = running && app.runtime.health == Some(Health::Online) && !app.runtime.up.is_empty();
+    let mode = app
+        .runtime
+        .mode
+        .filter(|_| running)
+        .map_or_else(|| "Mode —".to_owned(), |mode| mode.to_string());
+    let data = &app.management.snapshot;
     let file = app
         .config_path
         .file_name()
@@ -116,22 +101,161 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let profile = data
         .active_profile
         .as_deref()
-        .or_else(|| data.has_config.then_some(file.as_ref()));
-    if let Some(name) = profile
-        && available >= 4
-    {
-        let name = privacy::display(name, app.privacy_mask);
-        line.push_span(Span::styled(
-            format!("  {}", elide(&display_text(&name), available - 2)),
-            Theme::LABEL,
-        ));
+        .or_else(|| data.has_config.then_some(file.as_ref()))
+        .filter(|_| !read_only)
+        .map(|name| display_text(&privacy::display(name, app.privacy_mask)));
+
+    // Try increasingly compact forms before dropping any field. Keep both rates
+    // together and reserve a few cells for a profile even when its name is long.
+    for level in 0..=3 {
+        let compact = level > 0;
+        let separator = if level >= 2 { "·" } else { " · " };
+        let dot = if running { '●' } else { '○' };
+        let mut line = Line::default();
+        if level <= 1 {
+            line.push_span(Span::styled(" boxtui ", Modifier::BOLD));
+        }
+        let status = if level == 3 || level >= 1 && area.width < 110 {
+            short_state
+        } else {
+            &state
+        };
+        line.push_span(Span::styled(format!("{dot} {status}"), color));
+        status_field(&mut line, separator, network_badge("TUN", tun, Theme::WARN));
+        if app.privacy_mask {
+            status_field(&mut line, separator, Span::styled("Privacy", Theme::ACCENT));
+        }
+        let flags = [
+            Span::styled(mode.clone(), Theme::ACCENT),
+            Span::styled(
+                match port {
+                    Some(port) => format!("Mixed :{port}"),
+                    None => "Mixed —".into(),
+                },
+                Theme::LABEL,
+            ),
+            network_badge("LAN", lan, Theme::ACCENT),
+        ];
+        for flag in flags {
+            if level < 3
+                || line.width() + usize::from(separator.cell_width()) + flag.width()
+                    <= usize::from(width)
+            {
+                status_field(&mut line, separator, flag);
+            }
+        }
+
+        let rate = |arrow: char, value, color: Color| {
+            Span::styled(
+                if !live {
+                    format!("{arrow}—")
+                } else if compact {
+                    format!("{arrow}{}/s", compact_rate(value))
+                } else {
+                    format!("{arrow} {}/s", bytes(value))
+                },
+                color,
+            )
+        };
+        let up = rate('↑', app.runtime.traffic.up, Theme::OK);
+        let down = rate('↓', app.runtime.traffic.down, Theme::ACCENT);
+        let rate_gap = if compact { " " } else { "  " };
+        let rate_width =
+            separator.cell_width() + rate_gap.cell_width() + (up.width() + down.width()) as u16;
+        let message = activity
+            .map(|text| {
+                let text = if compact && running {
+                    match (area.width, text) {
+                        (..=89, "Checking configuration…") => "Check…",
+                        (..=89, "Fetching subscriptions…") => "Fetch…",
+                        _ => compact_activity(text),
+                    }
+                } else {
+                    text
+                };
+                (text, Theme::ACCENT)
+            })
+            .or(health);
+        let message_width =
+            message.map_or(0, |(text, _)| separator.cell_width() + text.cell_width());
+        let profile_min = profile
+            .as_deref()
+            .map_or(0, |name| separator.cell_width() + name.cell_width().min(8));
+        let free = width.saturating_sub(line.width() as u16);
+        if level < 3 && free < rate_width + message_width + profile_min {
+            continue;
+        }
+        let show_rates = free >= rate_width;
+        let mut left = free.saturating_sub(if show_rates { rate_width } else { 0 });
+        if let Some((text, color)) = message
+            && left > separator.cell_width()
+        {
+            let reserved = if profile.is_some() && running {
+                separator.cell_width() + 4
+            } else {
+                0
+            };
+            let message = elide(
+                text,
+                (left - separator.cell_width()).saturating_sub(reserved),
+            );
+            left -= separator.cell_width() + message.cell_width();
+            status_field(&mut line, separator, Span::styled(message, color));
+        }
+        if let Some(name) = &profile
+            && left > separator.cell_width()
+        {
+            let name = elide(name, left - separator.cell_width());
+            status_field(&mut line, separator, Span::styled(name, Theme::LABEL));
+        }
+        if show_rates {
+            status_field(&mut line, separator, up);
+            line.push_span(rate_gap);
+            line.push_span(down);
+        }
+        frame.render_widget(line, Rect { width, ..area });
+        break;
     }
-    line.spans.extend(rates);
-    frame.render_widget(line, Rect { width, ..area });
+}
+
+fn status_field(line: &mut Line<'static>, separator: &'static str, value: Span<'static>) {
+    line.push_span(Span::styled(separator, Theme::MUTED));
+    line.push_span(value);
+}
+
+fn network_badge(label: &str, status: Option<bool>, color: Color) -> Span<'static> {
+    match status {
+        Some(true) => Span::styled(
+            format!("{label} ON"),
+            Style::default()
+                .bg(color)
+                .fg(Theme::INK)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(false) => Span::styled(format!("{label} OFF"), Theme::LABEL),
+        None => Span::styled(format!("{label} ?"), Theme::WARN),
+    }
+}
+
+fn compact_rate(value: u64) -> String {
+    let (divisor, unit) = match value {
+        0..1024 => (1, "B"),
+        1024..1_048_576 => (1024, "K"),
+        1_048_576..1_073_741_824 => (1_048_576, "M"),
+        1_073_741_824..1_099_511_627_776 => (1_073_741_824, "G"),
+        _ => (1_099_511_627_776, "T"),
+    };
+    let whole = value / divisor;
+    if whole < 10 && divisor > 1 {
+        format!("{whole}.{}{unit}", (value % divisor) * 10 / divisor)
+    } else {
+        format!("{whole}{unit}")
+    }
 }
 
 fn compact_activity(activity: &str) -> &str {
     match activity {
+        "Testing latency…" => "Testing…",
         "Checking configuration…" => "Checking config…",
         "Applying configuration…" => "Applying config…",
         "Rolling back configuration…" => "Rolling back…",
@@ -169,9 +293,6 @@ pub(super) fn draw_tabs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             title.into()
         };
         let width = label.cell_width();
-        if page == Page::Settings {
-            x = area.right().saturating_sub(width);
-        }
         let hit = Rect { x, width, ..area }.intersection(area);
         frame.render_widget(Line::styled(label, Theme::tab(page == app.page)), hit);
         app.hits.0.push((hit, Hit::Page(page)));
@@ -223,26 +344,8 @@ fn actions(app: &App) -> Vec<Hint> {
         }
         Page::Dashboard => {
             add(&mut keys, Stop, None);
-            add(
-                &mut keys,
-                Tun,
-                Some(if manager.snapshot.tun {
-                    "TUN ON"
-                } else {
-                    "TUN OFF"
-                }),
-            );
-            add(
-                &mut keys,
-                Lan,
-                Some(if manager.snapshot.lan {
-                    "LAN ON"
-                } else {
-                    "LAN OFF"
-                }),
-            );
-            add(&mut keys, CopyProxy, Some("Copy Env"));
-            add(&mut keys, SpawnProxyShell, Some("Shell"));
+            add(&mut keys, Tun, Some("Toggle TUN"));
+            add(&mut keys, Lan, Some("Toggle LAN"));
             add(&mut keys, Mode, None);
         }
         Page::Profiles if manager.focus_profiles => {
@@ -266,18 +369,22 @@ fn actions(app: &App) -> Vec<Hint> {
             if !app.read_only() {
                 keys.extend(manager.settings_hint());
             }
-            add(&mut keys, Network, Some("Network"));
+            add(&mut keys, Network, Some("Network form"));
             add(&mut keys, EditSettings, Some("Settings file"));
             add(&mut keys, Doctor, Some("Doctor"));
         }
         Page::Rules => {
             add(&mut keys, Start, None);
-            keys.push(("←/→", "Section"));
+            keys.push(("h/l", "Section"));
             add(&mut keys, EditTemplate, Some("Edit"));
             add(&mut keys, RefreshRules, Some("Refresh"));
         }
         _ if stopped => {
             add(&mut keys, Start, None);
+            if app.page == Page::Logs && app.logs.has_output() {
+                keys.push(("Enter", "Detail"));
+                add(&mut keys, LogLevel, Some("Level"));
+            }
             if filtered {
                 keys.push(search_hint);
             }
@@ -285,33 +392,48 @@ fn actions(app: &App) -> Vec<Hint> {
         Page::Proxies => {
             if app.runtime.proxies.focus_nodes {
                 add(&mut keys, SelectNode, Some("Select"));
-                add(&mut keys, TestGroup, None);
+                if app.runtime.can_open_group() {
+                    keys.push(("l", "Open group"));
+                }
+                if app.runtime.in_nested_group() {
+                    keys.push(("h", "Back"));
+                }
                 add(&mut keys, TestNode, Some("Test"));
             } else {
+                add(&mut keys, SelectNode, Some("Open"));
                 keys.push(switch);
-                add(&mut keys, TestGroup, None);
             }
             if !app.runtime.groups.is_empty() {
-                add(&mut keys, SortNodes, Some("Sort"));
                 keys.push(search_hint);
+                add(&mut keys, TestGroup, Some("Group test"));
+                add(&mut keys, SortNodes, Some("Sort"));
             }
         }
         Page::Connections => {
             if app.runtime.connections.has_connections() || filtered {
+                if app.runtime.connections.selected().is_some() {
+                    keys.push(("Enter", "Detail"));
+                }
+                add(&mut keys, Disconnect, Some("Disconnect"));
+                add(
+                    &mut keys,
+                    DisconnectFiltered,
+                    Some(if filtered { "Matches" } else { "All" }),
+                );
                 keys.push(search_hint);
-                add(&mut keys, SortConnections, Some("Sort"));
                 let pause_label = if app.runtime.connections.paused {
                     "Resume"
                 } else {
                     "Pause"
                 };
                 add(&mut keys, PauseConnections, Some(pause_label));
-                add(&mut keys, Disconnect, Some("Disconnect"));
+                add(&mut keys, SortConnections, Some("Sort"));
             }
         }
         Page::Logs => {
             keys.push(search_hint);
-            add(&mut keys, LogLevel, Some("Filter"));
+            add(&mut keys, LogLevel, Some("Level"));
+            keys.push(("Enter", "Detail"));
             let pause_label = if app.logs.pause_at.is_some() {
                 "Resume"
             } else {
@@ -330,6 +452,7 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     // text input keep the anchors dimmed and take exclusive control of input.
     let editing = search(app).is_some_and(|(_, active)| active);
     let blocked = app.flow_active()
+        || app.detail_open()
         || app.menu.is_some()
         || app.management.modal.is_some()
         || app.confirm.is_some()
@@ -387,6 +510,16 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     if app.help {
         frame.render_widget(
             hints(&[("↑↓", "Scroll"), ("Esc", "Close help")], area.width),
+            area,
+        );
+        return;
+    }
+    if app.detail_open() {
+        frame.render_widget(
+            hints(
+                &[("↑↓", "Scroll"), ("Esc", "Back"), ("F8", "Privacy")],
+                area.width,
+            ),
             area,
         );
         return;

@@ -59,6 +59,31 @@ pub struct Node {
     pub delay: Option<u64>,
 }
 
+impl Node {
+    pub fn is_group(&self) -> bool {
+        is_group_kind(&self.kind)
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        ["direct", "block", "reject", "dns", "pass", "compatible"]
+            .iter()
+            .any(|kind| self.kind.eq_ignore_ascii_case(kind))
+    }
+}
+
+fn is_group_kind(kind: &str) -> bool {
+    [
+        "selector",
+        "urltest",
+        "fallback",
+        "loadbalance",
+        "load-balance",
+        "group",
+    ]
+    .iter()
+    .any(|name| kind.eq_ignore_ascii_case(name))
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 pub struct Traffic {
     pub up: u64,
@@ -93,7 +118,15 @@ pub struct Connection {
 #[serde(default, rename_all = "camelCase")]
 pub struct Metadata {
     pub network: String,
+    #[serde(deserialize_with = "null_default")]
     pub host: String,
+    #[serde(
+        alias = "sniffedHost",
+        alias = "sniffedDomain",
+        alias = "sniffDomain",
+        deserialize_with = "null_default"
+    )]
+    pub sniff_host: String,
     #[serde(
         rename = "destinationIP",
         alias = "destinationIp",
@@ -102,6 +135,18 @@ pub struct Metadata {
     pub destination_ip: String,
     #[serde(deserialize_with = "string_or_number")]
     pub destination_port: String,
+    #[serde(
+        rename = "sourceIP",
+        alias = "sourceIp",
+        deserialize_with = "null_default"
+    )]
+    pub source_ip: String,
+    #[serde(deserialize_with = "string_or_number")]
+    pub source_port: String,
+    #[serde(deserialize_with = "null_default")]
+    pub process: String,
+    #[serde(deserialize_with = "null_default")]
+    pub process_path: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -172,11 +217,7 @@ impl ProxiesResponse {
         let mut groups: Vec<_> = self
             .proxies
             .iter()
-            .filter(|(_, proxy)| {
-                ["selector", "urltest", "fallback"]
-                    .iter()
-                    .any(|kind| proxy.kind.eq_ignore_ascii_case(kind))
-            })
+            .filter(|(_, proxy)| is_group_kind(&proxy.kind))
             .map(|(name, proxy)| Group {
                 name: name.clone(),
                 kind: proxy.kind.clone(),
@@ -334,6 +375,25 @@ mod tests {
                 .connections
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn connections_deserialize_optional_diagnostic_metadata() {
+        let metadata: Metadata = serde_json::from_str(
+            r#"{
+            "host":null,"sniffedHost":"example.test",
+            "sourceIP":"fd00::123","sourcePort":5678,
+            "destinationIp":"192.0.2.1","destinationPort":"443",
+            "process":"browser","processPath":"/usr/bin/browser"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.sniff_host, "example.test");
+        assert_eq!(metadata.source_ip, "fd00::123");
+        assert_eq!(metadata.source_port, "5678");
+        assert_eq!(metadata.process_path, "/usr/bin/browser");
+        assert_eq!(metadata.destination_port, "443");
+        assert!(metadata.host.is_empty());
     }
 
     #[test]

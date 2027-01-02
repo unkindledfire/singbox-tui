@@ -47,7 +47,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
         Page::Profiles => manage::draw_profiles(frame, content, &mut app.management, &mut app.hits),
         Page::Rules => rules::draw(frame, content, app),
         Page::Connections => {
-            runtime::draw_connections(frame, content, &mut app.runtime, &mut app.hits, app.state);
+            runtime::draw_connections(
+                frame,
+                content,
+                &mut app.runtime,
+                &mut app.hits,
+                app.state,
+                app.flow.running_lan.unwrap_or(false),
+            );
         }
         Page::Logs => {
             draw_logs(frame, content, app);
@@ -141,33 +148,77 @@ pub(super) fn column(text: &str, width: u16) -> String {
 
 fn draw_logs(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> bool {
     let logs = &mut app.logs;
-    let badges = if matches!(app.state, KernelState::Running { .. }) {
-        let level = match logs.level {
+    if let Some(detail) = &mut logs.detail {
+        let inner = titled_panel(
+            frame,
+            area,
+            " Log detail ",
+            true,
+            Line::styled(" ↑↓ Scroll · Esc Back ", Theme::MUTED),
+        );
+        let [heading, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+        let line = &detail.line;
+        frame.render_widget(
+            Line::styled(
+                format!("{} · {}", line.label, line.source()),
+                log_color(&line.level),
+            ),
+            heading,
+        );
+        if !body.is_empty() {
+            let lines = wrapped_lines(line.display(app.privacy_mask), body.width, usize::MAX);
+            let max_scroll = lines.len().saturating_sub(usize::from(body.height));
+            detail.scroll = detail.scroll.min(max_scroll as u16);
+            let lines = lines
+                .into_iter()
+                .skip(usize::from(detail.scroll))
+                .take(usize::from(body.height))
+                .map(Line::raw)
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        return true;
+    }
+    let rows = if area.width >= 5 && area.height >= 3 {
+        area.height - 2
+    } else {
+        area.height
+    };
+    let level = logs.level;
+    let paused = logs.pause_at.is_some();
+    let horizontal = logs.horizontal;
+    let filtered = !logs.query.is_empty() || level.is_some();
+    let (entries, (position, count)) = logs.visible(rows);
+    let mut badges = if matches!(app.state, KernelState::Running { .. }) {
+        let (status, color) = if paused {
+            (" PAUSED ", Theme::WARN)
+        } else if position < count {
+            (" SCROLLED ", Theme::LABEL)
+        } else {
+            (" FOLLOW ", Theme::OK)
+        };
+        let level_label = match level {
             Some("debug") => "Debug",
             Some("info") => "Info",
             Some("warning") => "Warn",
             Some("error") => "Error",
             _ => "All",
         };
-        let (status, color) = if logs.pause_at.is_some() {
-            (" PAUSED ", Theme::WARN)
-        } else {
-            (" LIVE ", Theme::OK)
-        };
         vec![
             Span::styled(
-                format!(" Level: {level} "),
-                Theme::tab(logs.level.is_some()),
+                format!(" Level: {level_label} "),
+                Theme::tab(level.is_some()),
             ),
             Span::styled(status, color),
         ]
     } else {
         Vec::new()
     };
-    let inner = titled_panel(frame, area, " Logs ", false, Line::from(badges));
-    let horizontal = logs.horizontal;
-    let filtered = !logs.query.is_empty() || logs.level.is_some();
-    let entries = logs.visible(inner.height);
+    if count > 0 {
+        badges.push(Span::styled(format!(" {position}/{count} "), Theme::MUTED));
+    }
+    let inner = titled_panel(frame, area, " Logs ", true, Line::from(badges));
     if entries.is_empty() {
         let empty = if filtered {
             EmptyState::new(
@@ -185,20 +236,33 @@ fn draw_logs(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> bool {
     }
     let lines = entries
         .into_iter()
-        .map(|entry| {
-            let color = match entry.label.as_str() {
-                "stdout" => Theme::ACCENT,
-                "stderr" => Theme::WARN,
-                level => log_color(level),
-            };
+        .enumerate()
+        .map(|(row, entry)| {
+            let selected = row + 1 == position.min(usize::from(rows));
+            let label_width = inner.width.min(9);
+            let text = entry.display(app.privacy_mask);
             Line::from(vec![
-                Span::styled(column(&entry.label, 9), color),
-                Span::raw(entry.display(app.privacy_mask)),
+                Span::styled(column(&entry.label, label_width), log_color(&entry.level)),
+                Span::raw(log_window(text, horizontal, inner.width - label_width)),
             ])
+            .style(super::design::focus_row(selected, true))
         })
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).scroll((0, horizontal)), inner);
+    frame.render_widget(Paragraph::new(lines), inner);
     true
+}
+
+fn log_window(text: &str, offset: u16, width: u16) -> String {
+    let mut skipped = 0_u16;
+    let mut start = 0;
+    for grapheme in Span::raw(text).styled_graphemes(Style::default()) {
+        if skipped >= offset {
+            break;
+        }
+        skipped = skipped.saturating_add(grapheme.symbol.cell_width());
+        start += grapheme.symbol.len();
+    }
+    elide(&text[start..], width)
 }
 
 pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -223,7 +287,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let local: &[Hint] = match app.page {
         Page::Dashboard => &[("↑↓ / Enter", "Run a Quick Start step")],
         Page::Proxies => &[
-            ("h/l / ←→", "Switch pane"),
+            ("h/l / ←→", "Switch pane or browse nested groups"),
             ("/ / Esc", "Search or clear filter"),
         ],
         Page::Profiles => &[
@@ -233,10 +297,12 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         ],
         Page::Rules => &[("h/l / ←→", "Switch section")],
         Page::Connections => &[
+            ("Enter", "View connection details"),
             ("/ / Esc", "Search or clear filter"),
             ("Delete", "Disconnect selected"),
         ],
         Page::Logs => &[
+            ("Enter", "View log details"),
             ("h/l / ←→", "Pan"),
             ("/ / Esc", "Search or clear filter"),
             ("d/i/w/e", "Set log level"),
@@ -448,6 +514,7 @@ mod tests {
                     name: "Main".into(),
                     active: true,
                     raw: false,
+                    ..Default::default()
                 });
             app.runtime_event(clash_api::Event::Groups(vec![Group {
                 name: "Main".into(),
@@ -619,6 +686,55 @@ mod tests {
     }
 
     #[test]
+    fn logs_render_truncation_focus_and_private_details_at_supported_sizes() {
+        use crate::core::{Event, LogStream};
+
+        for (width, height) in [(80, 24), (120, 32), (160, 45)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::new("config.json".into());
+            app.page = Page::Logs;
+            app.state = KernelState::Running {
+                pid: 42,
+                since: std::time::Instant::now(),
+                attached: false,
+            };
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            for _ in 0..height {
+                app.event(Event::Log(LogStream::Stderr, "DEBUG[0000] before".into()));
+            }
+            let long = format!("INFO[0000] {} end on sample.example", "节点".repeat(100));
+            app.event(Event::Log(LogStream::Stderr, long));
+            let draw_logs_text = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        draw_logs(frame, area, app);
+                    })
+                    .unwrap();
+                (0..height)
+                    .map(|y| row(terminal.backend().buffer(), y))
+                    .collect::<String>()
+            };
+            let text = draw_logs_text(&mut app, &mut terminal);
+            assert!(text.contains("▶ Logs") && text.contains("FOLLOW"));
+            assert!(text.contains('…') && !text.contains("end on sample.example"));
+            app.key(key(KeyCode::Up));
+            let text = draw_logs_text(&mut app, &mut terminal);
+            assert!(text.contains("SCROLLED"));
+            assert!(text.contains(&format!("{height}/{}", height + 1)));
+            app.key(key(KeyCode::End));
+            app.key(key(KeyCode::Enter));
+            let text = draw_logs_text(&mut app, &mut terminal);
+            assert!(text.contains("Log detail") && text.contains("end on sample.example"));
+            app.set_privacy(true);
+            let text = draw_logs_text(&mut app, &mut terminal);
+            assert!(!text.contains("sample.example"));
+            app.key(key(KeyCode::Esc));
+            assert!(draw_logs_text(&mut app, &mut terminal).contains("FOLLOW"));
+        }
+    }
+
+    #[test]
     fn dashboard_footer_keeps_context_and_shortcuts_at_eighty_columns() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut app = App::new("config.json".into());
@@ -634,7 +750,13 @@ mod tests {
         };
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let running = row(terminal.backend().buffer(), 23);
-        for key in ["x Stop", "T TUN OFF", "L LAN OFF", ": Actions", "? Help"] {
+        for key in [
+            "x Stop",
+            "T Toggle TUN",
+            "L Toggle LAN",
+            ": Actions",
+            "? Help",
+        ] {
             assert!(running.contains(key), "{running}");
         }
     }

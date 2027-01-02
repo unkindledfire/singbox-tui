@@ -59,6 +59,18 @@ fn export_readme_frames() {
         return;
     }
     let mut app = seeded_app();
+    app.flow.shell_env = Some("Unset");
+    // Show the managed selector and its nested URLTest group in both views.
+    let mut groups = std::mem::take(&mut app.runtime.groups);
+    let auto = crate::clash_api::Node {
+        name: groups[1].name.clone(),
+        kind: groups[1].kind.clone(),
+        delay: None,
+    };
+    groups[0].name = "proxy".into();
+    groups[0].current = auto.name.clone();
+    groups[0].nodes.insert(0, auto);
+    app.runtime_event(crate::clash_api::Event::Groups(groups));
     // Fill the visible traffic history with synthetic samples.
     for (up, down) in [
         (21, 65),

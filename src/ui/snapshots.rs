@@ -40,6 +40,10 @@ pub(super) fn seeded_app() -> App {
         since: Instant::now(),
         attached: true,
     }));
+    app.event(Event::RunningSummary(crate::config::summary::RunningSummary::from_config(&serde_json::json!({
+        "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":2080}],
+        "route":{"rules":[{"clash_mode":"Direct","outbound":"direct"},{"clash_mode":"Global","outbound":"proxy"}],"final":"proxy"}
+    }))));
     app.detach_available = cfg!(target_os = "linux");
     let mixed = "127.0.0.1:2080".parse().unwrap();
     app.event(Event::Access {
@@ -148,41 +152,59 @@ pub(super) fn seeded_app() -> App {
                     name: "海外 Overseas".into(),
                     enabled: true,
                     nodes: 42,
-                    used: 28 * GIB,
+                    used: Some(28 * GIB),
                     total: Some(100 * GIB),
                     expire: Some(1_893_456_000),
                     updated_at: Some(1_800_000_000),
                     needs_validation: false,
+                    ..Default::default()
                 },
                 SubscriptionSummary {
                     name: "备用 Backup".into(),
                     enabled: false,
                     nodes: 3,
-                    used: 0,
+                    used: Some(0),
                     total: None,
                     expire: None,
                     updated_at: None,
                     needs_validation: false,
+                    ..Default::default()
                 },
             ],
             profiles: vec![
                 ProfileSummary {
                     name: "日常 Daily".into(),
+                    path: "/data/boxtui/profiles/日常 Daily.toml".into(),
+                    details: Some(management::ProfileDetails {
+                        subscriptions: vec!["海外 Overseas".into()],
+                        nodes: Some(42),
+                        routing: "Shared",
+                        dns: "Shared",
+                        inbounds: "Mixed".into(),
+                    }),
                     active: true,
                     raw: false,
                 },
                 ProfileSummary {
                     name: "本地 Local".into(),
+                    path: "/data/boxtui/profiles/本地 Local.toml".into(),
                     active: false,
                     raw: true,
+                    ..Default::default()
                 },
             ],
             active_profile: Some("日常 Daily".into()),
             has_config: true,
             data_dir: "/data/boxtui".into(),
-            mixed_port: 2080,
-            api_port: 9090,
-            has_api_secret: true,
+            network: crate::config::NetworkSettings {
+                mixed_port: 2080,
+                ..Default::default()
+            },
+            controller: Some(crate::config::summary::Controller {
+                address: "127.0.0.1:9090".into(),
+                loopback: true,
+                authenticated: true,
+            }),
             delay_url: "https://probe.example.test/generate_204".into(),
             refresh_seconds: 3,
             kernel: "/usr/local/bin/sing-box".into(),
@@ -249,11 +271,12 @@ fn finish_fixture_import(app: &mut App) {
         name: IMPORT_NAME.into(),
         enabled: true,
         nodes: 7,
-        used: 0,
+        used: Some(0),
         total: None,
         expire: None,
         updated_at: Some(1_800_000_000),
         needs_validation: false,
+        ..Default::default()
     });
     app.management_event(management::Event::Snapshot(Box::new(snapshot)));
     app.management_event(management::Event::SubscriptionImported {
@@ -371,7 +394,7 @@ fn capture(app: &mut App, name: &str, expected: &str, width: u16, height: u16) -
     }
     assert!(
         output.contains(expected),
-        "{name} at {width}x{height} needs {expected:?}"
+        "{name} at {width}x{height} needs {expected:?}\n{output}"
     );
 
     if let Ok(batch) = std::env::var("BOXTUI_UX_SNAPSHOTS") {
@@ -397,7 +420,7 @@ fn capture(app: &mut App, name: &str, expected: &str, width: u16, height: u16) -
 
 #[test]
 fn review_frames() {
-    for (width, height) in [(80, 24), (120, 36)] {
+    for (width, height) in [(80, 24), (120, 32), (120, 36), (160, 45)] {
         let mut app = seeded_app();
         let render = |app: &mut App, name, expected| capture(app, name, expected, width, height);
         for (page, name, expected) in [
@@ -419,10 +442,23 @@ fn review_frames() {
             }
             if matches!(page, Page::Dashboard) {
                 assert!(image.contains("72.0 GiB") && image.contains("2030-01-01"));
-                assert!(image.contains("Mixed port") && image.contains("● Running"));
-                let legend = image.lines().find(|l| l.contains('▲')).unwrap();
-                assert!(legend.contains('▼') && legend.to_lowercase().matches("peak").count() == 2);
-                assert!(image.contains("L LAN") && !image.contains("[U]"));
+                assert!(
+                    image.contains(":2080") && image.contains("TUN OFF"),
+                    "{image}"
+                );
+                let up = image
+                    .lines()
+                    .position(|l| l.contains("↑ Upload · peak"))
+                    .unwrap();
+                let down = image
+                    .lines()
+                    .position(|l| l.contains("↓ Download · peak"))
+                    .unwrap();
+                assert!(down > up + 1);
+                assert!(image.contains("L Toggle LAN") && !image.contains("[U]"));
+                assert!(!image.contains("Mixed port"));
+                #[cfg(not(windows))]
+                assert_eq!(image.matches("Copy Env").count(), 1);
                 assert!(image.contains("→ 1.14.11"));
             }
         }
@@ -431,8 +467,8 @@ fn review_frames() {
         press(&mut app, KeyCode::Right);
         render(&mut app, "proxies-node-focus", "timeout");
         app.runtime_event(clash_api::Event::Busy(Some("Testing latency…")));
-        let image = render(&mut app, "proxies-testing", "Testing latency…");
-        assert!(image.lines().next().unwrap().contains("Testing latency…"));
+        let image = render(&mut app, "proxies-testing", "Testing");
+        assert!(image.lines().next().unwrap().contains("Testing"));
         app.runtime_event(clash_api::Event::Busy(None));
         app.runtime_event(clash_api::Event::Delays(vec![(
             "纽约 New York".into(),
@@ -533,7 +569,7 @@ fn review_frames() {
         let image = render(&mut app, "connections", "document.example.test:443");
         let header = image.lines().nth(3).unwrap();
         assert!(header.contains("Up") && header.contains("Down"), "{header}");
-        assert_eq!(header.contains("Chain"), width == 120, "{header}");
+        assert!(header.contains("Chain"), "{header}");
         let first_connection = image.lines().nth(4).unwrap();
         assert!(first_connection.contains("1.0 MiB") && first_connection.contains("12.0 MiB"));
         press(&mut app, KeyCode::Char('D'));
@@ -567,11 +603,13 @@ fn review_frames() {
         }
         assert!(status.contains("Rule") && status.contains(":2080") && status.contains("…"));
         assert!(status.contains("↑") && status.contains("↓") && status.contains("q Quit"));
-        if width == 120 {
-            assert!(status.contains("↑ 56.0 KiB/s  ↓ 448.0 KiB/s"));
+        if width < 160 {
+            assert!(status.contains("↑56K/s ↓448K/s"), "{status}");
+        } else {
+            assert!(status.contains("↑ 56.0 KiB/s  ↓ 448.0 KiB/s"), "{status}");
         }
         assert!(image.contains("东京 Tokyo") && image.contains("72.0 GiB"));
-        assert!(image.contains("L LAN"));
+        assert!(image.contains("L Toggle LAN"));
 
         app.page = Page::Proxies;
         let image = render(&mut app, "long-proxies", "timeout");
@@ -598,11 +636,12 @@ fn review_frames() {
                 name: format!("{ordinal} {LONG_LABEL}"),
                 enabled: true,
                 nodes: 42,
-                used: 0,
+                used: Some(0),
                 total: Some(ordinal * GIB),
                 expire: Some(1_893_456_000),
                 updated_at: None,
                 needs_validation: false,
+                ..Default::default()
             })
             .collect();
         let image = render(&mut app, "many-quotas", "Subscription quotas");
@@ -627,11 +666,7 @@ fn review_frames() {
         let mut empty = App::new("/data/boxtui/runtime/config.json".into());
         let image = render(&mut empty, "empty-dashboard", "Stopped");
         assert!(!image.contains(":0"));
-        assert!(
-            image
-                .lines()
-                .any(|l| l.contains("Mixed port") && l.contains("—"))
-        );
+        assert!(image.lines().next().unwrap().contains("TUN"));
         empty.page = Page::Proxies;
         let image = render(&mut empty, "empty-proxies", "Kernel stopped");
         assert_eq!(image.matches("Kernel stopped").count(), 1);
@@ -695,13 +730,17 @@ fn review_frames() {
             attached: true,
         }));
         busy.runtime_event(clash_api::Event::Mode(Mode::Global));
-        busy.management.snapshot.mixed_port = 65535;
-        busy.management.snapshot.lan = true;
+        busy.flow.running_port = Some(65535);
+        busy.flow.running_lan = Some(true);
+        busy.event(Event::Access {
+            mixed: None,
+            tun: true,
+        });
         busy.event(Event::CheckingConfig(true));
         let label = if width == 80 {
-            "Checking config…"
+            "Check…"
         } else {
-            "Checking configuration…"
+            "Checking config"
         };
         let image = render(&mut busy, "busy-attached-check", label);
         let status = image.lines().next().unwrap();
@@ -714,9 +753,9 @@ fn review_frames() {
         busy.event(Event::CheckingConfig(false));
         busy.management_event(management::Event::Busy(Some("Fetching subscriptions…")));
         let label = if width == 80 {
-            "Fetching subs…"
+            "Fetch…"
         } else {
-            "Fetching subscriptions…"
+            "Fetching subs"
         };
         let image = render(&mut busy, "busy-attached-fetch", label);
         let status = image.lines().next().unwrap();
@@ -851,7 +890,7 @@ fn logs_surface_level_and_pause_state_without_losing_stopped_history() {
         capture(&mut app, "logs-filter", &format!("Level: {level}"), 80, 24);
     }
     press(&mut app, KeyCode::Char(' '));
-    capture(&mut app, "logs-resumed", "LIVE", 80, 24);
+    capture(&mut app, "logs-resumed", "FOLLOW", 80, 24);
     app.event(Event::State(KernelState::Stopped));
     let screen = capture(&mut app, "logs-after-stop", "handshake expired", 80, 24);
     assert!(!screen.contains("STOPPED") && !screen.contains("Level:"));
@@ -1054,6 +1093,7 @@ fn user_paths_are_compact_and_keep_the_original_file_targets() {
     app.management.snapshot.data_dir = dir.display().to_string();
     app.management.snapshot.kernel = home.join("bin/sing-box").display().to_string();
     app.management.snapshot.profiles[0].name = "home".into();
+    app.management.snapshot.profiles[0].path = dir.join("profiles/home.toml");
     for (width, height) in [(80, 24), (120, 36)] {
         app.page = Page::Dashboard;
         let image = capture(&mut app, "home-dashboard", "~/", width, height);
@@ -1070,7 +1110,7 @@ fn user_paths_are_compact_and_keep_the_original_file_targets() {
         assert!(
             image
                 .lines()
-                .nth(usize::from(height - 4))
+                .nth(usize::from(height - 7))
                 .unwrap()
                 .contains("──────")
         );
@@ -1127,4 +1167,187 @@ fn settings_update_still_needs_explicit_confirmation() {
     app.event(Event::Version("sing-box version 1.14.11".into()));
     let image = capture(&mut app, "settings-up-to-date", "Enter Check", 80, 24);
     assert!(!image.contains("1.14.11 available"));
+}
+
+#[test]
+fn running_routes_and_controller_observations_have_distinct_lifetimes() {
+    for (width, height) in [(80, 24), (120, 32), (160, 45)] {
+        let mut app = seeded_app();
+        app.page = Page::Rules;
+        let config = serde_json::json!({"route":{
+            "rules":[{"domain_suffix":"internal.example.test","outbound":"office"}],
+            "rule_set":[{"type":"local","tag":"office-set"},{"type":"remote","tag":"remote-set","url":"https://user.invalid/hidden"}],
+            "final":"office"
+        }});
+        app.event(Event::RunningSummary(
+            crate::config::summary::RunningSummary::from_config(&config),
+        ));
+        let screen = capture(&mut app, "ordered-routes", "final → office", width, height);
+        for label in [
+            "Running config",
+            "internal.example.test",
+            "Rule Sets (2)",
+            "Local",
+            "Remote",
+            "Controller · /rules (3)",
+            "h/l Section",
+        ] {
+            assert!(screen.contains(label), "{screen}");
+        }
+        assert!(!screen.contains("user.invalid"));
+        app.runtime_event(clash_api::Event::RulesUnavailable);
+        let screen = capture(
+            &mut app,
+            "rules-unavailable",
+            "/rules unavailable",
+            width,
+            height,
+        );
+        assert!(screen.contains("final → office") && !screen.contains("DomainSuffix"));
+        app.set_privacy(true);
+        assert!(
+            !capture(&mut app, "private-routes", "Running config", width, height)
+                .contains("internal.example.test")
+        );
+        app.event(Event::State(KernelState::Stopped));
+        assert!(!capture(&mut app, "stopped-routes", "Stopped", width, height).contains("office"));
+    }
+}
+
+#[test]
+fn details_and_control_api_obey_privacy_in_all_layouts() {
+    for (width, height) in [(80, 24), (120, 32), (160, 45)] {
+        let mut app = seeded_app();
+        app.page = Page::Connections;
+        let list = capture(&mut app, "connection-keys", "Enter Detail", width, height);
+        assert!(list.lines().last().unwrap().contains("D All"));
+        press(&mut app, KeyCode::Enter);
+        let detail = capture(
+            &mut app,
+            "connection-detail",
+            "Connection details",
+            width,
+            height,
+        );
+        for label in [
+            "Source",
+            "Process",
+            "Full chain",
+            "Start time",
+            "document.example.test",
+        ] {
+            assert!(detail.contains(label), "{detail}");
+        }
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        assert!(matches!(app.key(repeat), Action::Continue));
+        assert!(app.runtime.connections.detail_open());
+        app.set_privacy(true);
+        assert!(
+            !capture(
+                &mut app,
+                "private-detail",
+                "Connection details",
+                width,
+                height
+            )
+            .contains("document.example.test")
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.runtime.connections.detail_open());
+        app.set_privacy(false);
+        app.page = Page::Settings;
+        let endpoint = app.management.snapshot.controller.as_mut().unwrap();
+        endpoint.authenticated = false;
+        let settings = capture(&mut app, "api-loopback", "127.0.0.1:9090", width, height);
+        assert!(settings.contains("Loopback only"));
+        let endpoint = app.management.snapshot.controller.as_mut().unwrap();
+        endpoint.address = "0.0.0.0:9090".into();
+        endpoint.loopback = false;
+        let settings = capture(&mut app, "api-external", "0.0.0.0:9090", width, height);
+        assert!(settings.contains("No auth on non-loopback"));
+        app.page = Page::Logs;
+        let logs = capture(&mut app, "log-keys", "f Level", width, height);
+        assert!(logs.contains("Enter Detail") && logs.contains("/ Search"));
+    }
+}
+
+#[test]
+fn details_keep_page_actions_and_search_inactive() {
+    for page in [Page::Logs, Page::Connections] {
+        let mut app = seeded_app();
+        app.page = page;
+        press(&mut app, KeyCode::Enter);
+        for key in ['/', 'T', 'x', 'd', ':', '1'] {
+            let action = app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            assert!(matches!(action, Action::Continue));
+            assert!(!app.searching() && app.menu.is_none() && app.confirm.is_none());
+            assert!(app.page == page);
+        }
+        assert!(matches!(
+            app.key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+            Action::Manage(management::Command::TogglePrivacy)
+        ));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.searching());
+    }
+}
+
+#[test]
+fn sensitive_settings_and_form_require_explicit_tun_confirmation() {
+    for width in [80, 120, 160] {
+        let mut app = seeded_app();
+        app.page = Page::Settings;
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down);
+        }
+        for form in [false, true] {
+            let key = if form {
+                press(&mut app, KeyCode::Char('n'));
+                let Some(super::manage::Modal::Form { input, .. }) = &mut app.management.modal
+                else {
+                    panic!("Missing network form")
+                };
+                let mut next = app.management.snapshot.network.clone();
+                next.tun_auto_route = !next.tun_auto_route;
+                next.allow_lan = true;
+                input.text = toml::to_string_pretty(&next).unwrap();
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)
+            } else {
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)
+            };
+            assert!(matches!(app.key(key), Action::Continue));
+            if crate::platform::remote_session() {
+                assert!(matches!(app.menu, Some(super::menu::Menu::Tun(_))));
+                press(&mut app, KeyCode::Esc);
+            } else {
+                assert!(app.explicit_confirm());
+                let height = match width {
+                    80 => 24,
+                    120 => 32,
+                    _ => 45,
+                };
+                let screen = capture(
+                    &mut app,
+                    "tun-setting-guard",
+                    "Connections may drop",
+                    width,
+                    height,
+                );
+                assert!(screen.contains("Enter cancels"));
+                if form {
+                    assert!(screen.contains("LAN ON"), "{screen}");
+                }
+                assert!(matches!(
+                    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    Action::Continue
+                ));
+                assert!(app.confirm.is_none());
+            }
+        }
+    }
 }

@@ -199,17 +199,25 @@ async fn log_flood_leaves_space_for_control_and_redacts_known_secret() {
         events
             .try_send(Event::Health(Health::Reconnecting))
             .unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            Event::LogHealth(Health::Online)
+        ));
         let mut logs = 0;
+        let mut feed_stopped = false;
         loop {
             match stream.recv().await.unwrap() {
                 Event::Log(line) => {
+                    assert!(!feed_stopped);
                     assert_eq!(line.payload, "…");
                     logs += 1;
                 }
+                Event::LogHealth(Health::Reconnecting) => feed_stopped = true,
                 Event::Health(Health::Reconnecting) => break,
                 _ => panic!("unexpected event"),
             }
         }
+        assert!(feed_stopped);
         assert!(logs > 0 && logs < 8);
         server.await.unwrap();
     };

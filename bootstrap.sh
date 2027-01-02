@@ -3,7 +3,7 @@
 if (
     installer=$(mktemp) || exit 1
     trap 'rm -f -- "$installer"' EXIT
-    source_url=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.1.0/install.sh
+    source_url=https://raw.githubusercontent.com/unkindledfire/singbox-tui/v1.1.1/install.sh
     digest=783e324b843366c5285b465df150109c72248bb5c70a92aface0091e6cf47e36
 
     fetch_installer() {

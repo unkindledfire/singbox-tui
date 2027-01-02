@@ -54,8 +54,10 @@ pub enum Event {
     Traffic(Traffic),
     Memory(u64),
     Connections(Connections, std::time::Instant),
+    LogHealth(Health),
     Log(Log),
     Rules(Vec<Rule>),
+    RulesUnavailable,
     Notice(Result<(), String>),
     Busy(Option<&'static str>),
 }
@@ -423,6 +425,8 @@ impl Snapshot {
         }
         if let Some(rules) = self.rules {
             send(events, Event::Rules(rules)).await;
+        } else {
+            send(events, Event::RulesUnavailable).await;
         }
         send(events, Event::Groups(self.groups)).await;
     }

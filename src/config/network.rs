@@ -33,6 +33,15 @@ pub(super) fn default_tun_addresses() -> Vec<String> {
 }
 
 impl NetworkSettings {
+    pub fn tun_changed(&self, next: &Self) -> bool {
+        self.tun != next.tun
+            || self.tun_auto_route != next.tun_auto_route
+            || self.tun_auto_redirect != next.tun_auto_redirect
+            || self.tun_filter_ipv6 != next.tun_filter_ipv6
+            || self.tun_stack != next.tun_stack
+            || self.tun_addresses != next.tun_addresses
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.mixed_port != 0 && self.api_port != 0 && self.mixed_port != self.api_port,

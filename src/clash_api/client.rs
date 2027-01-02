@@ -373,6 +373,11 @@ impl Client {
             .await;
             let failure = match connected {
                 Ok(Ok((mut stream, _))) => {
+                    if matches!(feed, Feed::Logs)
+                        && events.send(Event::LogHealth(Health::Online)).await.is_err()
+                    {
+                        return;
+                    }
                     if matches!(feed, Feed::Logs | Feed::Memory) {
                         set_feed(feeds, feed, Health::Online);
                     }
@@ -400,7 +405,12 @@ impl Client {
                             _ => continue,
                         };
                         // Reserve channel space for status and requested operations.
-                        let reserve = events.max_capacity() / 8;
+                        // A full log burst must leave room for the feed transition.
+                        let reserve = if matches!(feed, Feed::Logs) {
+                            (events.max_capacity() / 8).max(2)
+                        } else {
+                            events.max_capacity() / 8
+                        };
                         if matches!(feed, Feed::Logs)
                             && (bytes.len() > MAX_LOG_MESSAGE_BYTES
                                 || events.capacity() <= reserve
@@ -451,6 +461,9 @@ impl Client {
                 }
                 _ => Health::Reconnecting,
             };
+            if matches!(feed, Feed::Logs) && events.send(Event::LogHealth(failure)).await.is_err() {
+                return;
+            }
             set_feed(feeds, feed, failure);
             tokio::select! {
                 _ = time::sleep(retry) => {}

@@ -13,8 +13,9 @@ use crate::{
 };
 
 use super::{
+    actions::Id,
     app::{Action, App, Page, display_text},
-    design::{EmptyState, Theme, focus_panel, focus_row, home_path, middle_elide, panel},
+    design::{EmptyState, Theme, focus_panel, focus_row, home_path, middle_elide, panel, toggle},
     manage, runtime,
     view::{column, elide},
 };
@@ -25,9 +26,6 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         draw_service(frame, area, app);
         return;
     }
-    let show_env = app.flow.mixed.is_some() && running && !app.privacy_mask && !app.flow_active();
-    let (access, area) = split_top(area, if show_env { 2 } else { 1 });
-    draw_access(frame, access, app);
     let snapshot = &app.management.snapshot;
     let quota_count = snapshot
         .subscriptions
@@ -50,15 +48,33 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ])
         .areas(area);
         let (kernel, rest) = split_top(left, kernel_height);
-        let (network, rest) = split_top(rest, 8);
-        let (guide, _) = split_top(rest, guide_height);
+        let network_height = if running {
+            rest.height.saturating_sub(guide_height + 5).max(3)
+        } else {
+            3
+        };
+        let (network, rest) = split_top(rest, network_height);
+        let (guide, rest) = split_top(rest, guide_height);
+        let (shell, _) = split_top(rest, 5);
 
         draw_kernel(frame, kernel, app);
         manage::draw_network(frame, network, app);
         draw_quick_start(frame, guide, &quick_start, app.quick_index);
+        draw_shell_proxy(frame, shell, app);
 
         let min_traffic_height = if running { 11 } else { 5 };
-        let desired_quota_height = quota_count.saturating_mul(2).saturating_add(2);
+        let desired_quota_height = 2 + snapshot
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| {
+                if s.used.is_some() && s.total.is_some_and(|v| v > 0) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>();
         let quota_height = if quota_count == 0 {
             0
         } else {
@@ -76,13 +92,16 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         draw_kernel(frame, kernel, app);
         // Reserve the guide first on very short screens. When the network
         // rows fit, keep the same card order as the two-column layout.
-        let show_network = rest.height >= 8 + guide_height;
-        let (network, rest) = split_top(rest, if show_network { 8 } else { 0 });
+        let show_network = rest.height >= 3 + guide_height;
+        let (network, rest) = split_top(rest, if show_network { 3 } else { 0 });
         if show_network {
             manage::draw_network(frame, network, app);
         }
         let (guide, rest) = split_top(rest, guide_height);
         draw_quick_start(frame, guide, &quick_start, app.quick_index);
+        let show_shell = rest.height >= 9;
+        let (shell, rest) = split_top(rest, if show_shell { 5 } else { 0 });
+        draw_shell_proxy(frame, shell, app);
         let (traffic, quotas) = split_top(rest, if running { 9 } else { 5 });
         draw_traffic(frame, traffic, app, running);
         if quota_count != 0 && quotas.height >= 3 {
@@ -119,55 +138,63 @@ fn draw_service(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
-fn draw_access(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let data = &app.management.snapshot;
-    let mut line = Line::from(Span::styled(" Access  ", Theme::key()));
-    if let KernelState::Running { attached, .. } = app.state {
-        line.push_span(Span::styled(
-            if attached { "Attached  " } else { "Managed  " },
-            Theme::OK,
-        ));
-        if app.flow.tun {
-            line.push_span(Span::styled("TUN  ", Theme::OK));
-        }
-        if let Some((bind, _)) = app.flow.mixed {
-            line.push_span(Span::raw(if app.privacy_mask {
-                "Mixed [hidden]".into()
-            } else {
-                format!("Mixed {bind}")
-            }));
-            if !app.privacy_mask && area.height > 1 {
-                frame.render_widget(
-                    Line::styled(
-                        format!(
-                            " Shell Env  {}   [c] Copy Env   [Ctrl+O] Spawn Proxy Shell",
-                            app.flow.shell_env.unwrap_or("Unverified")
-                        ),
-                        Theme::key(),
-                    ),
-                    Rect::new(area.x, area.y + 1, area.width, 1),
-                );
-            }
-        } else if !app.flow.tun {
-            line.push_span(Span::styled("Mixed unverified · F2 Doctor", Theme::WARN));
-        }
-    } else if data.quick_pending {
-        line.push_span(Span::styled("Import paused · Enter Resume", Theme::WARN));
-    } else if matches!(app.state, KernelState::Starting) {
-        line.push_span("Starting · Checking listeners…");
-    } else if !data.kernel_available && app.management.kernel_version.is_none() {
-        line.push_span(Span::styled(
-            "Kernel missing · [U] Install stable · [i] Quick Import",
-            Theme::WARN,
-        ));
-    } else {
-        line.push_span(if data.has_config {
-            "Stopped · [s] Start   [i] Quick Import"
-        } else {
-            "Not ready · [i] Quick Import"
-        });
+fn draw_shell_proxy(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if area.height < 3 {
+        return;
     }
-    frame.render_widget(line, area);
+    let inner = panel(frame, area, " Shell Proxy ");
+    let mut rows = if cfg!(windows) {
+        vec![Line::from(vec![
+            Span::styled("System proxy  ", Theme::LABEL),
+            toggle(app.management.snapshot.system_proxy),
+        ])]
+    } else {
+        let status = if app.privacy_mask {
+            privacy::HIDDEN
+        } else {
+            app.flow.shell_env.unwrap_or("—")
+        };
+        let color = match status {
+            "Conflict" | "Partial" => Theme::WARN,
+            "Matched" => Theme::OK,
+            _ => Theme::TEXT,
+        };
+        vec![Line::from(vec![
+            Span::styled("Shell Env  ", Theme::LABEL),
+            Span::styled(status, color),
+        ])]
+    };
+    if cfg!(windows) && Id::ShellProxy.unavailable(app).is_none() {
+        rows.push(shell_hint("P", "Toggle System Proxy"));
+    } else if Id::CopyProxy.unavailable(app).is_none() {
+        rows.push(shell_hint("c", "Copy Env"));
+    } else if app.privacy_mask {
+        rows.push(shell_hint("F8", "Privacy mask"));
+    }
+    if Id::SpawnProxyShell.unavailable(app).is_none() {
+        rows.push(shell_hint("Ctrl+O", "Spawn Proxy Shell"));
+    } else if matches!(app.state, KernelState::Running { .. }) {
+        rows.push(Line::styled("Mixed listener unverified", Theme::WARN));
+        if rows.len() <= 2 {
+            rows.push(shell_hint("F2", "Doctor"));
+        }
+    } else {
+        rows.push(Line::styled("Waiting for the kernel", Theme::MUTED));
+    }
+    for (offset, line) in rows.into_iter().take(usize::from(inner.height)).enumerate() {
+        frame.render_widget(
+            line,
+            Rect::new(inner.x, inner.y + offset as u16, inner.width, 1),
+        );
+    }
+}
+
+fn shell_hint(key: &'static str, label: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("[{key}]"), Theme::key()),
+        Span::raw(" "),
+        Span::raw(label),
+    ])
 }
 
 fn split_top(area: Rect, height: u16) -> (Rect, Rect) {
@@ -516,11 +543,12 @@ mod tests {
                 name: "Provider".into(),
                 enabled: true,
                 nodes: 1,
-                used: 256,
+                used: Some(256),
                 total: Some(1024),
                 expire: None,
                 updated_at: None,
                 needs_validation: false,
+                ..SubscriptionSummary::default()
             });
         let running = render(&app);
         assert!(running.lines().nth(22).unwrap().ends_with('┘'));
@@ -531,5 +559,138 @@ mod tests {
         assert!(!running.contains("Kernel stopped"));
         assert!(!running.contains("Running (PID"));
         assert!(!running.contains("Clash API"));
+    }
+
+    #[test]
+    fn dashboard_shell_card_owns_shortcuts_and_preserves_the_leaf_of_a_long_chain() {
+        use crate::clash_api::{Event, Group};
+
+        for (width, height) in [(80, 24), (120, 32), (160, 45)] {
+            let mut app = App::new("config.json".into());
+            app.event(crate::core::Event::State(KernelState::Running {
+                pid: 42,
+                since: std::time::Instant::now(),
+                attached: true,
+            }));
+            let local = "127.0.0.1:2080".parse().unwrap();
+            app.event(crate::core::Event::Access {
+                mixed: Some((local, local)),
+                tun: true,
+            });
+            app.management.snapshot.has_config = true;
+            let leaf = format!("{}leaf-01", "东京 Tokyo ".repeat(10));
+            app.runtime_event(Event::Groups(vec![
+                Group {
+                    name: "proxy".into(),
+                    kind: "Selector".into(),
+                    current: "auto".into(),
+                    nodes: Vec::new(),
+                },
+                Group {
+                    name: "auto".into(),
+                    kind: "URLTest".into(),
+                    current: leaf,
+                    nodes: Vec::new(),
+                },
+            ]));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::view::draw(frame, &mut app))
+                .unwrap();
+            let rows = terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>();
+            let screen = rows.join("\n");
+            for label in ["Network", "Shell Proxy", "[Ctrl+O] Spawn Proxy Shell"] {
+                assert!(screen.contains(label), "{screen}");
+            }
+            if !cfg!(windows) {
+                assert_eq!(screen.matches("Shell Env").count(), 1, "{screen}");
+                assert_eq!(screen.matches("Copy Env").count(), 1, "{screen}");
+            }
+            assert!(!screen.contains(" Access "), "{screen}");
+            let outbound = rows.iter().find(|row| row.contains("Outbound")).unwrap();
+            assert!(
+                outbound.contains('…') && outbound.contains("leaf-01"),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_uses_runtime_access_at_all_sizes_and_tracks_privacy() {
+        use crate::clash_api::{Event, Health, Mode, Traffic};
+
+        for (width, height) in [(80, 24), (120, 32), (160, 45)] {
+            let mut app = App::new("config.json".into());
+            app.event(crate::core::Event::State(KernelState::Running {
+                pid: 42,
+                since: std::time::Instant::now(),
+                attached: true,
+            }));
+            app.management.snapshot.active_profile = Some("private.example".into());
+            app.management.snapshot.network.mixed_port = 9999;
+            app.runtime_event(Event::Health(Health::Online));
+            app.runtime_event(Event::Mode(Mode::Rule));
+            app.runtime_event(Event::Traffic(Traffic {
+                up: 2048,
+                down: 8192,
+            }));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut status = |app: &App| {
+                terminal
+                    .draw(|frame| {
+                        super::super::chrome::draw_status(frame, Rect::new(0, 0, width, 1), app)
+                    })
+                    .unwrap();
+                terminal.backend().buffer().content()[..usize::from(width)]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            };
+            let pending = status(&app);
+            assert!(
+                pending.contains("TUN ?") && pending.contains("LAN ?"),
+                "{pending}"
+            );
+            assert!(!pending.contains("9999"), "{pending}");
+            app.event(crate::core::Event::Access {
+                mixed: Some((
+                    "0.0.0.0:2080".parse().unwrap(),
+                    "127.0.0.1:2080".parse().unwrap(),
+                )),
+                tun: true,
+            });
+            let running = status(&app);
+            for field in [
+                "TUN ON",
+                "LAN ON",
+                "Rule",
+                "Mixed :2080",
+                "private",
+                "↑",
+                "↓",
+                "q Quit",
+            ] {
+                assert!(running.contains(field), "{running}");
+            }
+            app.set_privacy(true);
+            let masked = status(&app);
+            for field in ["TUN ON", "Privacy", "q Quit"] {
+                assert!(masked.contains(field), "{masked}");
+            }
+            assert!(!masked.contains("private"), "{masked}");
+            app.event(crate::core::Event::State(KernelState::Stopped));
+            let stopped = status(&app);
+            assert!(
+                stopped.contains("TUN OFF") && stopped.contains("LAN OFF"),
+                "{stopped}"
+            );
+            assert!(!stopped.contains("2080"), "{stopped}");
+        }
     }
 }

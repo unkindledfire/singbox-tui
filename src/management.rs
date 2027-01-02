@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -26,7 +27,7 @@ use crate::{
         write_atomic,
     },
     core, platform,
-    sub::{Store, Subscription},
+    sub::{OutboundCounts, Store, Subscription},
 };
 
 pub use crate::config::profiles::Template;
@@ -35,13 +36,22 @@ pub use quick_import::QuickImportState;
 use quick_import::{QuickImport, QuickImportRequest};
 
 pub enum Command {
-    QuickImport { url: String, name: Option<String> },
+    QuickImport {
+        url: String,
+        name: Option<String>,
+    },
     QuickInstallKernel,
     QuickResume,
     QuickCancel,
-    ImportSubscription { name: String, url: String },
+    ImportSubscription {
+        name: String,
+        url: String,
+    },
     EditSubscription(usize),
-    SaveSubscription { index: Option<usize>, text: String },
+    SaveSubscription {
+        index: Option<usize>,
+        text: String,
+    },
     RemoveSubscription(usize),
     ToggleSubscription(usize),
     RefreshSubscription(usize),
@@ -59,8 +69,10 @@ pub enum Command {
     EditorFailed(String),
     ToggleLan,
     ToggleTun(Box<NetworkSettings>),
-    ToggleTunOption(TunOption),
-    SetNetwork(String),
+    SetNetwork {
+        expected: Box<NetworkSettings>,
+        next: Box<NetworkSettings>,
+    },
     Diagnose,
     ExportDiagnostic(String),
     TogglePrivacy,
@@ -70,13 +82,6 @@ pub enum Command {
     InstallUpdate,
     Rollback,
     ExportLogs(String),
-}
-
-#[derive(Debug)]
-pub enum TunOption {
-    AutoRoute,
-    AutoRedirect,
-    FilterIpv6,
 }
 
 pub enum Event {
@@ -107,14 +112,10 @@ pub struct Snapshot {
     pub has_config: bool,
     pub native_source: Option<PathBuf>,
     pub data_dir: String,
-    pub mixed_port: u16,
-    pub api_port: u16,
-    pub has_api_secret: bool,
+    pub controller: Option<crate::config::summary::Controller>,
     pub delay_url: String,
     pub refresh_seconds: u64,
     pub kernel: String,
-    pub lan: bool,
-    pub tun: bool,
     pub system_proxy: bool,
     pub local_nodes: usize,
     pub release: Option<String>,
@@ -126,21 +127,160 @@ pub struct Snapshot {
     pub quick_target: String,
 }
 
+#[derive(Default)]
 pub struct SubscriptionSummary {
     pub name: String,
     pub enabled: bool,
     pub nodes: usize,
-    pub used: u64,
+    pub groups: usize,
+    pub builtins: usize,
+    pub unknown: usize,
+    pub filter_error: bool,
+    pub used: Option<u64>,
     pub total: Option<u64>,
     pub expire: Option<u64>,
     pub updated_at: Option<u64>,
     pub needs_validation: bool,
 }
 
+#[derive(Default)]
 pub struct ProfileSummary {
     pub name: String,
     pub active: bool,
     pub raw: bool,
+    pub path: PathBuf,
+    pub details: Option<ProfileDetails>,
+}
+
+pub struct ProfileDetails {
+    pub subscriptions: Vec<String>,
+    pub nodes: Option<usize>,
+    pub routing: &'static str,
+    pub dns: &'static str,
+    pub inbounds: String,
+}
+
+impl From<&Subscription> for SubscriptionSummary {
+    fn from(source: &Subscription) -> Self {
+        let counts = source.outbound_counts();
+        let filter_error = counts.is_err();
+        let counts = counts.unwrap_or_default();
+        Self {
+            name: source.name.clone(),
+            enabled: source.enabled,
+            nodes: counts.proxies,
+            groups: counts.groups,
+            builtins: counts.builtins,
+            unknown: counts.unknown,
+            filter_error,
+            used: source
+                .usage
+                .and_then(|usage| Some(usage.upload?.saturating_add(usage.download?))),
+            total: source.usage.and_then(|usage| usage.total),
+            expire: source.usage.and_then(|usage| usage.expire),
+            updated_at: source.updated_at,
+            needs_validation: source.needs_validation,
+        }
+    }
+}
+
+fn profile_summary(
+    entry: Entry,
+    active: Option<&str>,
+    sources: &[SubscriptionSummary],
+    local_nodes: usize,
+    tun: bool,
+) -> ProfileSummary {
+    let mut summary = ProfileSummary {
+        active: active == Some(entry.name.as_str()),
+        name: entry.name.clone(),
+        path: entry.path.clone(),
+        ..ProfileSummary::default()
+    };
+    let Ok(profile) = entry.read() else {
+        return summary;
+    };
+    if let Some(path) = entry.raw_path(&profile) {
+        summary.raw = true;
+        summary.path = path;
+        let Ok(config) = read_native_profile_details(&summary.path) else {
+            return summary;
+        };
+        let inbounds = config["inbounds"]
+            .as_array()
+            .map_or_else(Vec::new, |items| {
+                let mut types: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| item["type"].as_str())
+                    .collect();
+                types.sort_unstable();
+                types.dedup();
+                types
+            });
+        summary.details = Some(ProfileDetails {
+            subscriptions: Vec::new(),
+            nodes: Some(
+                config["outbounds"]
+                    .as_array()
+                    .map_or(0, |nodes| OutboundCounts::from_outbounds(nodes).proxies),
+            ),
+            routing: "Native",
+            dns: "Native",
+            inbounds: if inbounds.is_empty() {
+                "—".into()
+            } else {
+                inbounds.join(", ")
+            },
+        });
+    } else {
+        let matching: Vec<_> = sources
+            .iter()
+            .filter(|source| {
+                source.enabled
+                    && !source.needs_validation
+                    && (profile.subscriptions.is_empty()
+                        || profile.subscriptions.contains(&source.name))
+            })
+            .collect();
+        let nodes = matching.iter().try_fold(local_nodes, |count, source| {
+            (!source.filter_error).then_some(count.saturating_add(source.nodes))
+        });
+        let subscriptions = if profile.subscriptions.is_empty() {
+            matching.iter().map(|source| source.name.clone()).collect()
+        } else {
+            profile.subscriptions
+        };
+        summary.details = Some(ProfileDetails {
+            subscriptions,
+            nodes,
+            routing: "Shared",
+            dns: "Shared",
+            inbounds: if tun {
+                "Mixed + TUN".into()
+            } else {
+                "Mixed".into()
+            },
+        });
+    }
+    summary
+}
+
+fn read_native_profile_details(path: &Path) -> Result<serde_json::Value> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let metadata = std::fs::metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_BYTES,
+        "Native profile preview unavailable"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "Native profile preview unavailable"
+    );
+    crate::config::parse_native_json(&bytes)
 }
 
 struct Manager {
@@ -313,7 +453,7 @@ pub async fn run(
                 let activity = match &request {
                     Command::ImportSubscription { .. } => Some("Importing subscription…"),
                     Command::ActivateProfile(_) | Command::EditorFinished => Some("Applying configuration…"),
-                    Command::ToggleTun(_) | Command::ToggleLan | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Updating network settings…"),
+                    Command::ToggleTun(_) | Command::ToggleLan | Command::SetNetwork { .. } => Some("Updating network settings…"),
                     Command::CheckUpdate => Some("Checking for updates…"),
                     Command::InstallUpdate => Some("Updating sing-box…"),
                     Command::Rollback => Some("Rolling back configuration…"),
@@ -331,7 +471,7 @@ pub async fn run(
                     Command::EditorFinished => Some("Reload configuration"),
                     Command::InstallUpdate => Some("Install kernel"),
                     Command::Rollback => Some("Rollback"),
-                    Command::ToggleLan | Command::ToggleTun(_) | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Update network"),
+                    Command::ToggleLan | Command::ToggleTun(_) | Command::SetNetwork { .. } => Some("Update network"),
                     _ => None,
                 };
                 match manager.dispatch(request).await {
@@ -594,22 +734,13 @@ impl Manager {
                 self.apply_network_update(before, next).await?;
                 "TUN setting applied".into()
             }
-            Command::ToggleTunOption(option) => {
+            Command::SetNetwork { expected, next } => {
                 let before = self.network().await;
-                let mut next = before.clone();
-                let value = match option {
-                    TunOption::AutoRoute => &mut next.tun_auto_route,
-                    TunOption::AutoRedirect => &mut next.tun_auto_redirect,
-                    TunOption::FilterIpv6 => &mut next.tun_filter_ipv6,
-                };
-                *value = !*value;
-                self.apply_network_update(before, next).await?;
-                "TUN setting applied".into()
-            }
-            Command::SetNetwork(text) => {
-                let next = toml::from_str(&text)
-                    .map_err(|_| anyhow::anyhow!("Invalid network settings TOML"))?;
-                self.apply_network(next).await?;
+                ensure!(
+                    before == *expected,
+                    "Network settings changed · review settings and retry"
+                );
+                self.apply_network_update(before, *next).await?;
                 "Network settings applied".into()
             }
             Command::Diagnose => {
@@ -1126,7 +1257,7 @@ impl Manager {
         };
         let (index, subscription, editing) = subscription;
         let name = subscription.name.clone();
-        let count = subscription.nodes.len();
+        let count = subscription.outbound_counts()?.proxies;
         let current = self.subscription(index)?;
         let allow_pending = current.nodes.is_empty() || current.needs_validation;
         let store = Arc::clone(&self.store);
@@ -1144,7 +1275,8 @@ impl Manager {
             ""
         };
         Ok(FetchCompletion::Refreshed(format!(
-            "{name} {action} · {count} outbounds{suffix}"
+            "{name} {action} · {count} {}{suffix}",
+            if count == 1 { "node" } else { "nodes" }
         )))
     }
 
@@ -1154,7 +1286,7 @@ impl Manager {
         auto_prefix: bool,
     ) -> Result<String> {
         let name = subscription.name.clone();
-        let count = subscription.nodes.len();
+        let count = subscription.outbound_counts()?.proxies;
         let label = if count == 1 { "node" } else { "nodes" };
         let index = self.store.subscriptions.len();
         let store = Arc::clone(&self.store);
@@ -1370,11 +1502,6 @@ impl Manager {
         Ok(())
     }
 
-    async fn apply_network(&mut self, next: NetworkSettings) -> Result<()> {
-        let before = self.network().await;
-        self.apply_network_update(before, next).await
-    }
-
     async fn apply_network_update(
         &mut self,
         before: NetworkSettings,
@@ -1392,7 +1519,7 @@ impl Manager {
         let previous = self.rendered.clone();
         let (rendered, updates, settings) = background(move || {
             let enabling = next.tun && !before.tun;
-            if next.tun != before.tun || (next.tun && (next.tun_auto_route != before.tun_auto_route || next.tun_auto_redirect != before.tun_auto_redirect)) {
+            if before.tun_changed(&next) {
                 ensure!(!platform::remote_session(),"Use a local console for managed TUN route changes or the guarded service wizard");
             }
             if enabling {
@@ -1532,6 +1659,12 @@ impl Manager {
     }
 
     async fn network(&self) -> NetworkSettings {
+        self.network_summary().await.0
+    }
+
+    async fn network_summary(
+        &self,
+    ) -> (NetworkSettings, Option<crate::config::summary::Controller>) {
         let preferences = self.settings.preferences.clone();
         let default = preferences.network();
         let path = self.settings.config_path.clone();
@@ -1548,38 +1681,21 @@ impl Manager {
                     &native
                 }
             };
-            Ok(profiles::network_settings(rendered, &preferences))
+            let controller = crate::config::parse_native_json(&rendered.bytes)
+                .ok()
+                .and_then(|config| crate::config::summary::controller(&config));
+            Ok((
+                profiles::network_settings(rendered, &preferences),
+                controller,
+            ))
         })
         .await
-        .unwrap_or(default)
+        .unwrap_or((default, None))
     }
 
     async fn snapshot(&self) {
         let preferences = &self.settings.preferences;
-        let network = self.network().await;
-        let subscriptions = self
-            .store
-            .subscriptions
-            .iter()
-            .map(|item| {
-                let mut summary = SubscriptionSummary {
-                    name: item.name.clone(),
-                    enabled: item.enabled,
-                    nodes: item.nodes.len(),
-                    used: 0,
-                    total: None,
-                    expire: None,
-                    updated_at: item.updated_at,
-                    needs_validation: item.needs_validation,
-                };
-                if let Some(usage) = &item.usage {
-                    summary.used = usage.upload.saturating_add(usage.download);
-                    summary.total = usage.total;
-                    summary.expire = usage.expire;
-                }
-                summary
-            })
-            .collect();
+        let (network, controller) = self.network_summary().await;
         let active = self.active.clone();
         let entries: Vec<Entry> = self
             .profiles
@@ -1589,21 +1705,22 @@ impl Manager {
                 path: entry.path.clone(),
             })
             .collect();
-        let profiles = background(move || {
-            Ok(entries
+        let store = Arc::clone(&self.store);
+        let tun = preferences.tun;
+        let (subscriptions, profiles, local_nodes) = background(move || {
+            let subscriptions = store
+                .subscriptions
+                .iter()
+                .map(SubscriptionSummary::from)
+                .collect::<Vec<_>>();
+            let local_nodes = OutboundCounts::from_outbounds(&store.local_nodes).proxies;
+            let profiles = entries
                 .into_iter()
                 .map(|entry| {
-                    let raw = entry
-                        .read()
-                        .is_ok_and(|profile| profile.raw_config.is_some());
-                    let active = active.as_ref() == Some(&entry.name);
-                    ProfileSummary {
-                        name: entry.name,
-                        raw,
-                        active,
-                    }
+                    profile_summary(entry, active.as_deref(), &subscriptions, local_nodes, tun)
                 })
-                .collect())
+                .collect();
+            Ok((subscriptions, profiles, local_nodes))
         })
         .await
         .unwrap_or_default();
@@ -1622,9 +1739,7 @@ impl Manager {
                     .await
                     .is_ok_and(|file| file.is_file()),
             data_dir: self.settings.data_dir.display().to_string(),
-            mixed_port: network.mixed_port,
-            api_port: network.api_port,
-            has_api_secret: !preferences.api_secret.is_empty(),
+            controller,
             delay_url: if !preferences.privacy_mask
                 && preferences.delay_url == "https://www.gstatic.com/generate_204"
                 && (preferences.api_secret.is_empty()
@@ -1645,10 +1760,8 @@ impl Manager {
                 .sing_box
                 .as_ref()
                 .map_or_else(|| "PATH".into(), |path| path.display().to_string()),
-            lan: network.allow_lan,
-            tun: network.tun,
             system_proxy: self.proxy.enabled(),
-            local_nodes: self.store.local_nodes.len(),
+            local_nodes,
             release: self.release.as_ref().map(|release| release.version.clone()),
             github_mirror: preferences.github_mirror,
             network,
@@ -1960,6 +2073,85 @@ pub(crate) fn redact_log(text: &str, secret: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn profile_summary_matches_managed_subscription_selection_and_native_outbounds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Custom.toml");
+        std::fs::write(&path, "subscriptions = [\"Enabled\", \"Disabled\"]")?;
+        let entry = || Entry {
+            name: "Custom".into(),
+            path: path.clone(),
+        };
+        let sources = [
+            SubscriptionSummary {
+                name: "Enabled".into(),
+                enabled: true,
+                nodes: 2,
+                ..Default::default()
+            },
+            SubscriptionSummary {
+                name: "Disabled".into(),
+                nodes: 10,
+                ..Default::default()
+            },
+            SubscriptionSummary {
+                name: "Other".into(),
+                enabled: true,
+                nodes: 20,
+                ..Default::default()
+            },
+        ];
+        let managed = profile_summary(entry(), Some("Custom"), &sources, 1, true);
+        assert!(managed.active);
+        assert_eq!(managed.path, path);
+        let details = managed.details.unwrap();
+        assert_eq!(details.subscriptions, ["Enabled", "Disabled"]);
+        assert_eq!(details.nodes, Some(3));
+        assert_eq!(details.routing, "Shared");
+        assert_eq!(details.inbounds, "Mixed + TUN");
+
+        std::fs::write(&path, "raw_config = \"native.json\"")?;
+        std::fs::write(
+            dir.path().join("native.json"),
+            r#"{
+            "inbounds": [{"type":"tun"}],
+            "outbounds": [{"type":"selector"}, {"type":"direct"}, {"type":"vless"}]
+        }"#,
+        )?;
+        let native = profile_summary(entry(), None, &sources, 1, false);
+        assert!(native.raw);
+        assert_eq!(native.path, dir.path().join("native.json"));
+        let details = native.details.unwrap();
+        assert!(details.subscriptions.is_empty());
+        assert_eq!(details.nodes, Some(1));
+        assert_eq!(details.routing, "Native");
+        assert_eq!(details.inbounds, "tun");
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_summary_preserves_quota_field_absence() {
+        let source = Subscription {
+            usage: Some(crate::sub::Usage {
+                expire: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = SubscriptionSummary::from(&source);
+        assert_eq!(summary.used, None);
+        assert_eq!(summary.expire, Some(0));
+        let source = Subscription {
+            usage: Some(crate::sub::Usage {
+                upload: Some(0),
+                download: Some(0),
+                ..Default::default()
+            }),
+            ..source
+        };
+        assert_eq!(SubscriptionSummary::from(&source).used, Some(0));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn imports_subscriptions_without_blocking_and_preserves_store_on_failure() -> Result<()> {
@@ -1994,12 +2186,18 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut gate = Some((started, response));
             for (status, body) in [
-                ("200 OK", r#"[{"type":"direct","tag":"imported-node"}]"#),
+                (
+                    "200 OK",
+                    r#"[{"type":"socks","tag":"imported-node","server":"127.0.0.1","server_port":1080}]"#,
+                ),
                 ("200 OK", "{}"),
                 ("503 Service Unavailable", ""),
                 ("200 OK", r#"[{"type":"fixture-unsupported","tag":"bad"}]"#),
                 ("503 Service Unavailable", ""),
-                ("200 OK", r#"[{"type":"direct","tag":"replacement-node"}]"#),
+                (
+                    "200 OK",
+                    r#"[{"type":"socks","tag":"replacement-node","server":"127.0.0.1","server_port":1080}]"#,
+                ),
             ] {
                 let (mut socket, _) = listener.accept().await?;
                 let mut request = Vec::new();
@@ -2066,7 +2264,7 @@ mod tests {
         let imported = imported.expect("subscription snapshot precedes the notice");
         assert_eq!(imported.name, "Fixture source");
         assert_eq!(imported.nodes, 1);
-        assert_eq!(imported.used, 5);
+        assert_eq!(imported.used, Some(5));
         assert_eq!(imported.total, Some(9));
         assert_eq!(imported.expire, Some(2_000_000_000));
         assert!(imported.updated_at.is_some());
@@ -2117,7 +2315,7 @@ mod tests {
         commands.send(editor_form("recovered")?).await?;
         assert_eq!(
             next_notice(&mut event_rx).await,
-            Ok("Fixture source updated · 1 outbounds".into())
+            Ok("Fixture source updated · 1 node".into())
         );
         let recovered = Store::load(&store_path)?;
         let subscription = &recovered.subscriptions[0];

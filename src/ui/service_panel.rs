@@ -131,6 +131,34 @@ impl App {
     }
 
     pub(super) fn request_tun(&mut self) -> Action {
+        self.guard_network(Action::Manage(crate::management::Command::ToggleTun(
+            Box::new(self.management.snapshot.network.clone()),
+        )))
+    }
+
+    // Settings switches, the network form and global T share the same gate.
+    // The manager checks the expected configuration again after confirmation.
+    pub(super) fn guard_network(&mut self, action: Action) -> Action {
+        use crate::management::Command;
+        let (before, next) = match &action {
+            Action::Manage(Command::ToggleTun(expected)) => {
+                let mut next = expected.as_ref().clone();
+                next.tun = !next.tun;
+                (expected.as_ref(), next)
+            }
+            Action::Manage(Command::SetNetwork { expected, next }) => {
+                if !expected.tun_changed(next) {
+                    if expected.allow_lan != next.allow_lan {
+                        self.confirm =
+                            Some(("Change LAN access for the mixed listener?".into(), action));
+                        return Action::Continue;
+                    }
+                    return action;
+                }
+                (expected.as_ref(), next.as_ref().clone())
+            }
+            _ => return action,
+        };
         if self.management.busy.is_some()
             || matches!(self.state, crate::core::KernelState::Starting)
         {
@@ -140,9 +168,8 @@ impl App {
             );
             return Action::Continue;
         }
-        let data = &self.management.snapshot;
         let remote = crate::platform::remote_session();
-        let permission = (!data.tun)
+        let permission = (next.tun && !before.tun)
             .then(crate::platform::check_tun)
             .and_then(Result::err);
         if self.read_only() {
@@ -157,17 +184,24 @@ impl App {
         } else if let Some(error) = permission {
             self.menu = Some(Menu::Tun(error.to_string()));
         } else {
-            let operation = if data.tun { "Disable" } else { "Enable" };
+            let operation = match (before.tun, next.tun) {
+                (true, false) => "Disable",
+                (false, true) => "Enable",
+                _ => "Change",
+            };
+            let state = |on| if on { "ON" } else { "OFF" };
+            let lan = if before.allow_lan != next.allow_lan {
+                format!(" · LAN {}", state(next.allow_lan))
+            } else {
+                String::new()
+            };
             let message = format!(
-                "{operation} TUN in the active configuration? Auto route: {} · Redirect: {}. Connections may drop. [y] Confirm · Enter cancels",
-                data.network.tun_auto_route, data.network.tun_auto_redirect
+                "{operation} TUN settings?{lan}\nAuto route {} · Redirect {} · Filter IPv6 {}\nConnections may drop.\n[y] Confirm · Enter cancels",
+                state(next.tun_auto_route),
+                state(next.tun_auto_redirect),
+                state(next.tun_filter_ipv6)
             );
-            self.confirm = Some((
-                message.into(),
-                Action::Manage(crate::management::Command::ToggleTun(Box::new(
-                    data.network.clone(),
-                ))),
-            ));
+            self.confirm = Some((message.into(), action));
         }
         Action::Continue
     }

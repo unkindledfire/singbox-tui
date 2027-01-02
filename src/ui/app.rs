@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     cell::OnceCell,
     collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -23,6 +24,8 @@ const LOG_CAPACITY: usize = 1_000;
 const LOG_BYTE_CAPACITY: usize = 512 * 1024;
 const LOG_LINE_BYTES: usize = 4 * 1024;
 const LOG_INPUT_BYTES: usize = 16 * 1024;
+const LOG_PAIR_CAPACITY: usize = 128;
+const LOG_PAIR_WINDOW: Duration = Duration::from_millis(900);
 const SEARCH_BYTES: usize = 1024;
 const CLIPBOARD_BYTES: usize = 48 * 1024;
 
@@ -155,6 +158,16 @@ impl App {
     }
 
     pub(super) fn runtime_event(&mut self, event: clash_api::Event) {
+        match &event {
+            clash_api::Event::RulesUnavailable => self.management.rules.unavailable = true,
+            clash_api::Event::Rules(_) | clash_api::Event::Reset { .. } => {
+                self.management.rules.unavailable = false
+            }
+            _ => (),
+        }
+        if matches!(event, clash_api::Event::Reset { .. }) {
+            self.logs.log_feed(false);
+        }
         if matches!(event, clash_api::Event::Reset { .. })
             && matches!(
                 &self.confirm,
@@ -170,10 +183,16 @@ impl App {
         {
             self.confirm = None;
         }
-        if let clash_api::Event::Log(log) = event {
-            self.logs.push_level(&log.level, &log.payload);
-        } else if let Some((level, text)) = self.runtime.event(event) {
-            self.notify(level, text);
+        match event {
+            clash_api::Event::Log(log) => self.logs.push_level(&log.level, &log.payload),
+            clash_api::Event::LogHealth(health) => {
+                self.logs.log_feed(health == clash_api::Health::Online);
+            }
+            event => {
+                if let Some((level, text)) = self.runtime.event(event) {
+                    self.notify(level, text);
+                }
+            }
         }
     }
 
@@ -222,13 +241,25 @@ impl App {
             Event::State(state) => {
                 self.state = state;
                 self.flow.set_access(None, false);
+                self.flow.access_known = false;
+                self.flow.running_lan = None;
+                self.flow.running_port = None;
+                self.management.rules.set_running(Vec::new());
                 if !matches!(state, KernelState::Running { .. }) {
                     self.detach_available = false;
                 }
                 self.memory = None;
             }
             Event::DetachAvailable(available) => self.detach_available = available,
-            Event::Access { mixed, tun } => self.flow.set_access(mixed, tun),
+            Event::RunningSummary(summary) => {
+                self.flow.running_lan = summary.lan;
+                self.flow.running_port = summary.port;
+                self.management.rules.set_running(summary.routes);
+            }
+            Event::Access { mixed, tun } => {
+                self.flow.set_access(mixed, tun);
+                self.flow.access_known = true;
+            }
             Event::Failure(error) => self.report_failure(error),
             Event::Memory(bytes) => self.memory = bytes,
             Event::CheckingConfig(checking) => self.checking_config = checking,
@@ -284,6 +315,14 @@ impl App {
         }
     }
 
+    pub(super) fn detail_open(&self) -> bool {
+        match self.page {
+            Page::Logs => self.logs.detail.is_some(),
+            Page::Connections => self.runtime.connections.detail_open(),
+            _ => false,
+        }
+    }
+
     pub(super) fn searching(&self) -> bool {
         match self.page {
             Page::Logs => self.logs.searching,
@@ -298,7 +337,9 @@ impl App {
             self.confirm.as_ref().map(|(_, action)| action),
             Some(
                 Action::Terminal(_)
-                    | Action::Manage(management::Command::ToggleTun(_))
+                    | Action::Manage(
+                        management::Command::ToggleTun(_) | management::Command::SetNetwork { .. }
+                    )
                     | Action::Send(Command::Stop | Command::Restart)
                     | Action::Runtime(
                         clash_api::Command::Disconnect(_)
@@ -362,7 +403,7 @@ impl App {
             return self.menu_key(key);
         }
         if let Some(action) = self.management.modal_key(key) {
-            return action;
+            return self.guard_network(action);
         }
         if self.searching() {
             if unmodified {
@@ -398,6 +439,15 @@ impl App {
                 _ => (),
             }
             return Action::Continue;
+        }
+        if self.detail_open() && !matches!(key.code, KeyCode::F(8) | KeyCode::Char('q' | 'Q')) {
+            if !unmodified || (!press && matches!(key.code, KeyCode::Enter | KeyCode::Esc)) {
+                return Action::Continue;
+            }
+            return match self.page {
+                Page::Logs => self.logs.detail_key(key.code),
+                _ => self.runtime.connections.detail_key(key.code),
+            };
         }
         if self.pending_import_focus.is_some() && self.page == Page::Profiles {
             // A new interaction takes precedence over an eventual import result.
@@ -466,10 +516,13 @@ impl App {
                         Action::Continue
                     }
                     Page::Logs => {
-                        self.logs.key(code);
+                        if press || code != KeyCode::Enter {
+                            self.logs.key(code);
+                        }
                         Action::Continue
                     }
                     Page::Proxies => self.runtime.proxy_key(code),
+                    Page::Connections if code == KeyCode::Enter && !press => Action::Continue,
                     Page::Connections => self.runtime.connections.key(code),
                     _ => self.manage_key(code),
                 };
@@ -479,13 +532,10 @@ impl App {
     }
 
     pub(super) fn manage_key(&mut self, code: KeyCode) -> Action {
-        match self
-            .management
-            .key(self.page, code, &mut self.confirm, self.runtime.rules.len())
-        {
-            Action::Manage(management::Command::ToggleTun(_)) => self.request_tun(),
-            other => other,
-        }
+        let action =
+            self.management
+                .key(self.page, code, &mut self.confirm, self.runtime.rules.len());
+        self.guard_network(action)
     }
 
     pub(super) fn copy_logs(&mut self) -> Action {
@@ -533,6 +583,7 @@ impl App {
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Action {
         if self.flow_active()
+            || self.detail_open()
             || self.help
             || self.menu.is_some()
             || self.confirm.is_some()
@@ -584,10 +635,29 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogSource {
+    Stdout = 0,
+    Stderr = 1,
+    Api = 2,
+}
+
+impl LogSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::Api => "API",
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct LogLine {
     pub(super) label: String,
     pub(super) level: String,
     pub(super) text: String,
+    source: LogSource,
     lowercase: String,
     masked: OnceCell<String>,
     conceal: bool,
@@ -595,6 +665,10 @@ pub(super) struct LogLine {
 }
 
 impl LogLine {
+    pub(super) fn source(&self) -> &'static str {
+        self.source.label()
+    }
+
     pub(super) fn display(&self, privacy_mask: bool) -> &str {
         if privacy_mask {
             if self.conceal {
@@ -616,20 +690,34 @@ impl LogLine {
     }
 }
 
+pub(super) struct LogDetail {
+    pub(super) line: LogLine,
+    pub(super) scroll: u16,
+}
+
+struct PendingLog {
+    fingerprint: u64,
+    api: bool,
+    received: Instant,
+    serial: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Logs {
     entries: VecDeque<LogLine>,
     bytes: usize,
     offset: usize,
-    rows: usize,
     pub(super) horizontal: u16,
     pub(super) searching: bool,
     pub(super) query: String,
     pub(super) pause_at: Option<u64>,
     pub(super) level: Option<&'static str>,
+    pub(super) detail: Option<LogDetail>,
     filter: String,
     serial: u64,
     privacy_streams: [privacy::Continuation; 3],
+    api_online: bool,
+    pending: VecDeque<PendingLog>,
 }
 
 impl Logs {
@@ -639,30 +727,61 @@ impl Logs {
         self.searching = false;
         self.pause_at = None;
         self.level = None;
+        self.detail = None;
         self.offset = 0;
         self.horizontal = 0;
     }
 
     fn push(&mut self, stream: LogStream, text: &str) {
-        let (label, source) = match stream {
-            LogStream::Stdout => ("stdout", 0),
-            LogStream::Stderr => ("stderr", 1),
+        let source = match stream {
+            LogStream::Stdout => LogSource::Stdout,
+            LogStream::Stderr => LogSource::Stderr,
         };
-        self.push_labeled(label, "", text, source);
+        self.push_labeled(None, text, source);
     }
 
     fn push_level(&mut self, level: &str, text: &str) {
         let level = display_text(&level[..level.floor_char_boundary(32)]).to_lowercase();
-        let level = normalized_level(&level);
-        self.push_labeled(level, level, text, 2);
+        self.push_labeled(Some(normalized_level(&level)), text, LogSource::Api);
     }
 
-    fn push_labeled(&mut self, label: &str, level: &str, text: &str, source: usize) {
+    fn log_feed(&mut self, online: bool) {
+        self.api_online = online;
+        self.pending.clear();
+    }
+
+    fn push_labeled(&mut self, level: Option<&str>, text: &str, source: LogSource) {
         let raw_end = text.floor_char_boundary(LOG_INPUT_BYTES);
         let truncated = raw_end < text.len();
         let text = display_text(&text[..raw_end]);
-        let conceal = self.privacy_streams[source].conceal(&text);
-        let mut text = management::redact_log(&text, "");
+        let (level, body) = match level {
+            Some(level) => {
+                let (prefix, body) = process_log_prefix(&text);
+                (level, if prefix == level { body } else { &text })
+            }
+            None => process_log_prefix(&text),
+        };
+        let label = if level.is_empty() {
+            source.label()
+        } else {
+            level
+        };
+        let conceal = self.privacy_streams[source as usize].conceal(body);
+        // Compare complete records. Matching truncated text could hide a different event.
+        let fingerprint = (self.api_online && !truncated && matches!(level, "debug" | "info"))
+            .then(|| {
+                let mut state = DefaultHasher::new();
+                level.hash(&mut state);
+                body.hash(&mut state);
+                state.finish()
+            });
+        let now = Instant::now();
+        if let Some(fingerprint) = fingerprint
+            && self.pair(fingerprint, source, conceal, now)
+        {
+            return;
+        }
+        let mut text = management::redact_log(body, "");
         if text.len() > LOG_LINE_BYTES || truncated {
             text.truncate(text.floor_char_boundary(LOG_LINE_BYTES - '…'.len_utf8()));
             text.push('…');
@@ -680,6 +799,7 @@ impl Logs {
             label: label.into(),
             level: level.into(),
             text,
+            source,
             lowercase,
             masked: OnceCell::new(),
             conceal,
@@ -695,10 +815,93 @@ impl Logs {
         }
         self.entries.push_back(line);
         self.bytes += bytes;
+        if let Some(fingerprint) = fingerprint {
+            if self.pending.len() == LOG_PAIR_CAPACITY {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(PendingLog {
+                fingerprint,
+                api: source == LogSource::Api,
+                received: now,
+                serial: self.serial,
+            });
+        }
+    }
+
+    fn pair(&mut self, fingerprint: u64, source: LogSource, conceal: bool, now: Instant) -> bool {
+        while self.pending.front().is_some_and(|entry| {
+            now.duration_since(entry.received) > LOG_PAIR_WINDOW
+                || self
+                    .entries
+                    .front()
+                    .is_none_or(|line| entry.serial < line.serial)
+        }) {
+            self.pending.pop_front();
+        }
+        let api = source == LogSource::Api;
+        let Some(position) = self
+            .pending
+            .iter()
+            .position(|entry| entry.fingerprint == fingerprint && entry.api != api)
+        else {
+            return false;
+        };
+        let serial = self
+            .pending
+            .remove(position)
+            .expect("matching entry")
+            .serial;
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.serial == serial)
+        else {
+            return false;
+        };
+        // Both copies have the same body and level. Keep its list position while
+        // preferring the API source and the more conservative privacy decision.
+        if api {
+            entry.source = LogSource::Api;
+        }
+        entry.conceal |= conceal;
+        if let Some(detail) = &mut self.detail
+            && detail.line.serial == serial
+        {
+            detail.line.source = entry.source;
+            detail.line.conceal = entry.conceal;
+        }
+        true
+    }
+
+    fn detail_key(&mut self, code: KeyCode) -> Action {
+        let Some(detail) = &mut self.detail else {
+            return Action::Continue;
+        };
+        match code {
+            KeyCode::Esc | KeyCode::Enter => self.detail = None,
+            KeyCode::Char('j') | KeyCode::Down => detail.scroll = detail.scroll.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => detail.scroll = detail.scroll.saturating_sub(1),
+            KeyCode::PageDown => detail.scroll = detail.scroll.saturating_add(10),
+            KeyCode::PageUp => detail.scroll = detail.scroll.saturating_sub(10),
+            KeyCode::Char('g') | KeyCode::Home => detail.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => detail.scroll = u16::MAX,
+            _ => (),
+        }
+        Action::Continue
     }
 
     fn key(&mut self, code: KeyCode) {
         match code {
+            KeyCode::Enter => {
+                let line = self
+                    .entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| self.visible_match(entry))
+                    .nth(self.offset);
+                self.detail = line.cloned().map(|line| LogDetail { line, scroll: 0 });
+            }
             KeyCode::Char('j') | KeyCode::Down => self.offset = self.offset.saturating_sub(1),
             KeyCode::Char('k') | KeyCode::Up => {
                 self.offset = (self.offset + 1).min(self.max_offset());
@@ -788,21 +991,22 @@ impl Logs {
             .iter()
             .filter(|entry| self.visible_match(entry))
             .count()
-            .saturating_sub(self.rows.max(1))
+            .saturating_sub(1)
     }
 
-    pub(super) fn visible(&mut self, rows: u16) -> Vec<&LogLine> {
-        self.rows = usize::from(rows);
+    pub(super) fn visible(&mut self, rows: u16) -> (Vec<&LogLine>, (usize, usize)) {
+        let rows = usize::from(rows);
         let visible: Vec<_> = self
             .entries
             .iter()
             .filter(|entry| self.visible_match(entry))
             .collect();
-        self.offset = self
-            .offset
-            .min(visible.len().saturating_sub(self.rows.max(1)));
-        let end = visible.len() - self.offset;
-        visible[end.saturating_sub(self.rows)..end].to_vec()
+        // A cursor can reach the first line even when the whole log fits.
+        self.offset = self.offset.min(visible.len().saturating_sub(1));
+        let selected = visible.len() - self.offset;
+        let start = selected.saturating_sub(rows);
+        let end = (start + rows).min(visible.len());
+        (visible[start..end].to_vec(), (selected, visible.len()))
     }
 
     fn matches(&self, entry: &LogLine) -> bool {
@@ -848,6 +1052,39 @@ impl Logs {
     }
 }
 
+fn process_log_prefix(text: &str) -> (&'static str, &str) {
+    let mut remaining = text.trim_start();
+    // sing-box prints INFO[0000] or a timestamp followed by INFO.
+    for _ in 0..4 {
+        let (word, next) = remaining
+            .split_once(char::is_whitespace)
+            .unwrap_or((remaining, ""));
+        let token = word.trim_matches(['[', ']', ':']);
+        let level = token.split_once('[').map_or(token, |(level, _)| level);
+        let severity = match normalized_level(&level.to_ascii_lowercase()) {
+            "debug" => "debug",
+            "info" => "info",
+            "warning" => "warning",
+            "error" => "error",
+            _ => "",
+        };
+        if !severity.is_empty() && !next.is_empty() {
+            return (severity, next.trim_start());
+        }
+        let numeric = token.trim_start_matches(['+', '-']);
+        if !numeric.starts_with(|ch: char| ch.is_ascii_digit())
+            || !numeric
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || "-/:.TtZz+".contains(ch))
+            || (!numeric.contains(['-', '/', ':']) && numeric == token)
+        {
+            break;
+        }
+        remaining = next.trim_start();
+    }
+    ("", text)
+}
+
 pub(super) fn display_text(text: &str) -> String {
     let plain = strip_ansi_escapes::strip(text);
     String::from_utf8_lossy(&plain)
@@ -871,11 +1108,12 @@ mod tests {
                 name: "Existing".into(),
                 enabled: true,
                 nodes: 0,
-                used: 0,
+                used: Some(0),
                 total: None,
                 expire: None,
                 updated_at: None,
                 needs_validation: false,
+                ..Default::default()
             });
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let enter = key(KeyCode::Enter);
@@ -1058,12 +1296,68 @@ mod tests {
         for number in 1..=3 {
             logs.push(LogStream::Stdout, &number.to_string());
         }
-        assert_eq!(logs.visible(2)[0].text, "2");
+        assert_eq!(logs.visible(2).0[0].text, "2");
         logs.key(KeyCode::Char('g'));
         logs.push(LogStream::Stderr, "4");
-        assert_eq!(logs.visible(2)[0].text, "1");
+        assert_eq!(logs.visible(2).0[0].text, "1");
+        assert_eq!(logs.visible(20).1, (1, 4));
+        logs.key(KeyCode::Enter);
+        assert_eq!(logs.detail.as_ref().unwrap().line.text, "1");
+        logs.detail_key(KeyCode::Esc);
         logs.key(KeyCode::Char('G'));
-        assert_eq!(logs.visible(2)[0].text, "3");
+        assert_eq!(logs.visible(2).0[0].text, "3");
+    }
+
+    #[test]
+    fn logs_parse_process_levels_and_pair_duplicates_in_either_order() {
+        let mut logs = Logs::default();
+        logs.log_feed(true);
+        logs.push(LogStream::Stderr, "\x1b[36mINFO[0000]\x1b[0m connected");
+        logs.push(LogStream::Stderr, "INFO[0000] connected");
+        logs.push_level("info", "connected");
+        logs.push_level("info", "connected");
+        logs.push_level("debug", "checking route");
+        logs.push(
+            LogStream::Stdout,
+            "+0800 2027-01-02 12:34:56 DEBUG checking route",
+        );
+        logs.push(LogStream::Stderr, "WARN: network unavailable");
+        logs.push(LogStream::Stderr, "fatal: startup failed");
+        let collected = logs
+            .entries
+            .iter()
+            .map(|entry| (entry.label.as_str(), entry.text.as_str(), entry.source))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            collected,
+            [
+                ("info", "connected", LogSource::Api),
+                ("info", "connected", LogSource::Api),
+                ("debug", "checking route", LogSource::Api),
+                ("warning", "network unavailable", LogSource::Stderr),
+                ("error", "startup failed", LogSource::Stderr),
+            ]
+        );
+        logs.key(KeyCode::Char('w'));
+        assert_eq!(logs.visible(20).0[0].text, "network unavailable");
+    }
+
+    #[test]
+    fn logs_preserve_unmatched_and_offline_output_across_log_feed_sessions() {
+        let mut logs = Logs::default();
+        logs.push(LogStream::Stderr, "ERROR[0000] config check failed");
+        logs.push(LogStream::Stderr, "INFO before handshake");
+        logs.log_feed(true);
+        logs.push_level("info", "connected");
+        logs.push(LogStream::Stderr, "INFO only from stderr");
+        logs.log_feed(false);
+        logs.push(LogStream::Stderr, "INFO connected");
+        logs.log_feed(true);
+        logs.push_level("info", "only from stderr");
+        assert_eq!(logs.entries.len(), 6);
+        assert_eq!(logs.entries[0].text, "config check failed");
+        assert_eq!(logs.entries[3].source, LogSource::Stderr);
+        assert_eq!(logs.entries[4].source, LogSource::Stderr);
     }
 
     #[test]
@@ -1078,7 +1372,7 @@ mod tests {
         assert_eq!(logs.entries[0].text, "regular output");
         logs.query = "ERROR".into();
         logs.apply_query();
-        let visible = logs.visible(10);
+        let (visible, _) = logs.visible(10);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].text, "an Error");
     }
@@ -1115,9 +1409,9 @@ mod tests {
         logs.push_level("warning", "first");
         logs.action(Id::PauseLogs);
         logs.push_level("warn", "while paused");
-        assert_eq!(logs.visible(20).len(), 1);
+        assert_eq!(logs.visible(20).0.len(), 1);
         logs.action(Id::PauseLogs);
-        assert_eq!(logs.visible(20).len(), 2);
+        assert_eq!(logs.visible(20).0.len(), 2);
     }
 
     #[test]
@@ -1130,7 +1424,7 @@ mod tests {
         logs.action(Id::PauseLogs);
         logs.push(LogStream::Stdout, "connect via redacted late.test");
 
-        assert_eq!(logs.visible(10).len(), 1);
+        assert_eq!(logs.visible(10).0.len(), 1);
         assert!(logs.export(false).contains("example.test"));
         assert!(!logs.export(false).contains("late.test"));
         let (clipboard, truncated) = logs.clipboard(true);
@@ -1202,7 +1496,7 @@ mod tests {
     fn log_view_masks_sensitive_urls_but_keeps_diagnostics_readable() {
         let mut logs = Logs::default();
         logs.push(LogStream::Stderr, "failed at https://example.test/path?q=private while reading https://example.test/plain");
-        let text = &logs.visible(20)[0].text;
+        let text = &logs.visible(20).0[0].text;
         assert!(!text.contains("private"));
         assert!(text.starts_with("failed at "));
         assert!(text.ends_with("https://example.test/…"));

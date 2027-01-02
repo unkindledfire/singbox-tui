@@ -1,4 +1,4 @@
-//! Active rules come from the controller. DNS and inbound tabs describe local
+//! Running configuration and controller observations are separate. DNS and inbound tabs describe local
 //! templates only, so a raw profile is never mistaken for a managed profile.
 use std::path::Path;
 
@@ -52,15 +52,26 @@ pub(super) struct Rules {
     pub rows: Option<Vec<String>>,
     cursor: Cursor,
     routing: Cursor,
+    running: Vec<String>,
+    pub(super) unavailable: bool,
 }
 
 impl Rules {
+    pub(super) fn set_running(&mut self, rows: Vec<String>) {
+        self.running = rows.into_iter().map(|s| display_text(&s)).collect();
+        self.routing = Cursor::default();
+    }
+
+    fn count(&self, observed: usize) -> usize {
+        self.running.len() + observed + usize::from(observed > 0 || self.unavailable)
+    }
+
     pub fn key(&mut self, code: KeyCode, rule_count: usize) -> Action {
         let index = self.section as usize;
         match code {
             KeyCode::Left => self.section = Section::ALL[(index + 2) % 3],
             KeyCode::Right => self.section = Section::ALL[(index + 1) % 3],
-            _ if self.section == Section::Routing => self.routing.key(code, rule_count),
+            _ if self.section == Section::Routing => self.routing.key(code, self.count(rule_count)),
             _ => self
                 .cursor
                 .key(code, self.rows.as_ref().map_or(0, Vec::len)),
@@ -157,8 +168,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let section = app.management.rules.section;
     let template = app.management.rules.rows.as_deref().unwrap_or_default();
     let rules = &app.runtime.rules;
+    let route_count = app.management.rules.count(rules.len());
     let focused = if section == Section::Routing {
-        matches!(app.state, KernelState::Running { .. }) && !rules.is_empty()
+        matches!(app.state, KernelState::Running { .. }) && route_count > 0
     } else {
         !template.is_empty()
     };
@@ -189,7 +201,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let header = inner.height.min(2);
     if header == 2 {
         let source = if section == Section::Routing {
-            String::new()
+            let source = if !app.management.rules.running.is_empty() {
+                "── Running config · ordered rules "
+            } else if route_count > 0 {
+                "── Running config unavailable "
+            } else {
+                ""
+            };
+            elide(source, inner.width)
         } else {
             elide(
                 &format!("── Local template · {} ", section.template().filename()),
@@ -219,7 +238,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 "Waiting for routing rules",
                 None,
             )),
-            _ if rules.is_empty()
+            _ if route_count == 0
                 && app.runtime.health != Some(crate::clash_api::Health::Online) =>
             {
                 Some(EmptyState::new(
@@ -228,7 +247,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     Some((":", "Actions")),
                 ))
             }
-            _ if rules.is_empty() => Some(EmptyState::new(
+            _ if route_count == 0 => Some(EmptyState::new(
                 "No active rules",
                 "Waiting for rules from the controller.",
                 Some((":", "Actions")),
@@ -239,7 +258,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             empty.draw(frame, body);
             return;
         }
-        (&mut app.management.rules.routing, rules.len())
+        (&mut app.management.rules.routing, route_count)
     } else {
         if template.is_empty() {
             let title = if app.management.rules.rows.is_some() {
@@ -259,11 +278,27 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     };
     for (row, index) in cursor.window(len, body.height).enumerate() {
         let text = if section == Section::Routing {
-            let rule = &rules[index];
-            display_text(&format!(
-                "{}  {}  →  {}",
-                rule.kind, rule.payload, rule.proxy
-            ))
+            let running = &app.management.rules.running;
+            if let Some(row) = running.get(index) {
+                row.clone()
+            } else if index == running.len() {
+                if app.management.rules.unavailable {
+                    "Controller · /rules unavailable".into()
+                } else {
+                    let stale = if app.runtime.health == Some(crate::clash_api::Health::Online) {
+                        ""
+                    } else {
+                        " · stale"
+                    };
+                    format!("Controller · /rules ({}){stale}", rules.len())
+                }
+            } else {
+                let rule = &rules[index - running.len() - 1];
+                display_text(&format!(
+                    "  {}  {}  →  {}",
+                    rule.kind, rule.payload, rule.proxy
+                ))
+            }
         } else {
             template[index].clone()
         };
@@ -272,7 +307,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         frame
             .buffer_mut()
             .set_style(rect, focus_row(cursor.index == index, focused));
-        frame.render_widget(Span::raw(elide(&text, body.width)), rect);
+        // Keep the action visible even for a long list of match conditions.
+        let text = match text.rsplit_once(" → ") {
+            Some((condition, target)) if text.cell_width() > body.width && body.width >= 16 => {
+                let target = elide(target, body.width / 2);
+                format!(
+                    "{} → {target}",
+                    elide(
+                        condition,
+                        body.width.saturating_sub(target.cell_width() + 3)
+                    )
+                )
+            }
+            _ => elide(&text, body.width),
+        };
+        frame.render_widget(Span::raw(text), rect);
     }
 }
 

@@ -345,8 +345,11 @@ impl Manager {
         let (updated, subscription, nodes, probe) = background(move || {
             let (store, index) = prepare_store(&current, candidate)?;
             let source = &store.subscriptions[index];
-            let nodes = source.outbounds()?.len();
-            ensure!(nodes > 0, "No subscription nodes match the filters");
+            let nodes = source.outbound_counts()?.proxies;
+            ensure!(
+                nodes > 0,
+                "No proxy outbounds match the subscription filters"
+            );
             let library = Library::new(&settings.data_dir);
             let probe = subscription_probe(&library, &store, index)?;
             let name = source.name.clone();
@@ -519,7 +522,7 @@ mod tests {
         Subscription {
             name: name.into(),
             url: url.into(),
-            nodes: vec![json!({"type": "direct", "tag": tag})],
+            nodes: vec![json!({"type":"socks","tag":tag,"server":"127.0.0.1","server_port":1080})],
             ..Subscription::default()
         }
     }

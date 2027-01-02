@@ -9,7 +9,7 @@ use ratatui::{
     widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 
-use crate::management::{Command, Event, Snapshot, TunOption};
+use crate::management::{Command, Event, Snapshot};
 
 use super::{Action, FormInput, FormKind, Management, Modal, visible};
 use crate::ui::{
@@ -146,7 +146,7 @@ impl Setting {
             Self::Mirror => "Download mirror",
             Self::KernelUpdates => "Kernel updates",
             Self::Doctor => "Run diagnostics (Doctor)",
-            Self::ApiPort => "Control API port",
+            Self::ApiPort => "Control API",
             Self::ApiSecret => "API secret",
             Self::DelayUrl => "Latency test URL",
             Self::Refresh => "Refresh interval",
@@ -167,9 +167,17 @@ impl Setting {
                 data.release.as_deref().unwrap_or("Unchecked"),
                 data.privacy_mask,
             ),
-            Self::ApiPort => port(data.api_port),
-            Self::ApiSecret if data.has_api_secret => "Configured".into(),
-            Self::ApiSecret => "Unset".into(),
+            Self::ApiPort => data.controller.as_ref().map_or_else(
+                || "Not configured / unknown".into(),
+                |api| visible(&api.address, data.privacy_mask),
+            ),
+            Self::ApiSecret => match &data.controller {
+                Some(api) if api.authenticated => "Configured",
+                Some(api) if api.loopback => "Unset · Loopback only",
+                Some(_) => "Warning · No auth on non-loopback",
+                None => "—",
+            }
+            .into(),
             Self::DelayUrl => visible(&data.delay_url, data.privacy_mask),
             Self::Refresh => format!("{} s", data.refresh_seconds),
             Self::Data => visible(&home_path(Path::new(&data.data_dir)), data.privacy_mask),
@@ -205,7 +213,7 @@ impl Management {
                 self.modal = Some(Modal::Form {
                     title: "Network settings".into(),
                     input: FormInput { text, cursor },
-                    kind: FormKind::Network,
+                    kind: FormKind::Network(Box::new(self.snapshot.network.clone())),
                     focus: super::Focus::Text,
                     masked: false,
                 });
@@ -242,9 +250,20 @@ impl Management {
                         return Action::Continue;
                     }
                     Setting::Tun => Command::ToggleTun(Box::new(self.snapshot.network.clone())),
-                    Setting::AutoRoute => Command::ToggleTunOption(TunOption::AutoRoute),
-                    Setting::AutoRedirect => Command::ToggleTunOption(TunOption::AutoRedirect),
-                    Setting::FilterIpv6 => Command::ToggleTunOption(TunOption::FilterIpv6),
+                    Setting::AutoRoute | Setting::AutoRedirect | Setting::FilterIpv6 => {
+                        let mut next = self.snapshot.network.clone();
+                        match setting {
+                            Setting::AutoRoute => next.tun_auto_route = !next.tun_auto_route,
+                            Setting::AutoRedirect => {
+                                next.tun_auto_redirect = !next.tun_auto_redirect
+                            }
+                            _ => next.tun_filter_ipv6 = !next.tun_filter_ipv6,
+                        }
+                        Command::SetNetwork {
+                            expected: Box::new(self.snapshot.network.clone()),
+                            next: Box::new(next),
+                        }
+                    }
                     Setting::Privacy => Command::TogglePrivacy,
                     Setting::Doctor => return self.diagnose(),
                     _ => match setting.access(self) {
@@ -348,7 +367,15 @@ pub(in crate::ui) fn draw_settings(frame: &mut Frame<'_>, area: Rect, view: &mut
         } else {
             Span::styled(
                 setting.value(&view.snapshot),
-                if matches!(access, Access::ReadOnly) {
+                if setting == Setting::ApiSecret
+                    && view
+                        .snapshot
+                        .controller
+                        .as_ref()
+                        .is_some_and(|api| !api.authenticated && !api.loopback)
+                {
+                    Theme::WARN
+                } else if matches!(access, Access::ReadOnly) {
                     Theme::LABEL
                 } else {
                     Theme::TEXT

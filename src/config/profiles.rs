@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Preferences, write_atomic};
+use crate::sub::{OutboundKind, outbound_kind};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Template {
@@ -234,6 +235,14 @@ impl Library {
             inbounds: self.read_template(Template::Inbounds)?,
         };
         let nodes = sources.active_outbounds(&profile.subscriptions)?;
+        ensure!(
+            !nodes.is_empty()
+                || sources
+                    .active_subscriptions(&profile.subscriptions)
+                    .next()
+                    .is_none(),
+            "No proxy outbounds match the active subscription filters"
+        );
         let value = compile(preferences, profile, templates, nodes)?;
         Ok(Rendered {
             bytes: serde_json::to_vec_pretty(&value)?,
@@ -373,7 +382,7 @@ fn compile(
 
 fn strategy(profile: &Profile, preferences: &Preferences, nodes: &[Value]) -> Result<Vec<Value>> {
     let mut used = HashSet::from(["direct", "proxy", "auto"]);
-    let mut names = Vec::new();
+    let mut proxies = Vec::new();
     for node in nodes {
         let name = node["tag"]
             .as_str()
@@ -383,33 +392,19 @@ fn strategy(profile: &Profile, preferences: &Preferences, nodes: &[Value]) -> Re
             used.insert(name),
             "Duplicate or reserved outbound tag: {name}"
         );
-        names.push(name);
+        if outbound_kind(node) == OutboundKind::Proxy {
+            proxies.push(name);
+        }
     }
-    let auto_names: Vec<_> = nodes
-        .iter()
-        .zip(&names)
-        .filter_map(|(node, name)| {
-            (!matches!(
-                node["type"].as_str(),
-                Some(
-                    "direct"
-                        | "block"
-                        | "dns"
-                        | "selector"
-                        | "urltest"
-                        | "group"
-                        | "fallback"
-                        | "loadbalance"
-                )
-            ))
-            .then_some(*name)
-        })
-        .collect();
+    ensure!(
+        nodes.is_empty() || !proxies.is_empty(),
+        "No usable proxy outbounds for the managed profile"
+    );
     let mut all = vec![json!({"type":"direct","tag":"direct"})];
     let mut choices = Vec::new();
-    if profile.urltest && !auto_names.is_empty() {
+    if profile.urltest && !proxies.is_empty() {
         all.push(json!({
-            "type":"urltest","tag":"auto","outbounds":auto_names,
+            "type":"urltest","tag":"auto","outbounds":proxies,
             "url":profile.test_url.as_ref().unwrap_or(&preferences.delay_url),
             "interval":profile.test_interval.as_deref().unwrap_or("3m")
         }));
@@ -421,7 +416,7 @@ fn strategy(profile: &Profile, preferences: &Preferences, nodes: &[Value]) -> Re
             "Duplicate or reserved region tag"
         );
         let pattern = Regex::new(&region.pattern).context("Invalid region filter")?;
-        let matches: Vec<_> = names
+        let matches: Vec<_> = proxies
             .iter()
             .copied()
             .filter(|name| pattern.is_match(name))
@@ -431,7 +426,7 @@ fn strategy(profile: &Profile, preferences: &Preferences, nodes: &[Value]) -> Re
             choices.push(region.name.as_str());
         }
     }
-    choices.extend(names);
+    choices.extend(proxies);
     choices.push("direct");
     all.push(json!({"type":"selector","tag":"proxy","outbounds":choices}));
     Ok(all)
@@ -923,7 +918,7 @@ mod tests {
             &preferences,
             &profile,
             templates(),
-            vec![json!({"type":"direct","tag":"node"})],
+            vec![json!({"type":"socks","tag":"node","server":"127.0.0.1","server_port":1080})],
         )
         .unwrap();
         assert_eq!(data["inbounds"][0]["listen"], "0.0.0.0");
@@ -940,48 +935,60 @@ mod tests {
             .iter()
             .find(|outbound| outbound["tag"] == "proxy")
             .unwrap();
-        assert_eq!(proxy["outbounds"], json!(["Area", "node", "direct"]));
+        assert_eq!(
+            proxy["outbounds"],
+            json!(["auto", "Area", "node", "direct"])
+        );
     }
 
     #[test]
-    fn urltest_excludes_strategy_groups_and_non_proxy_outbounds() {
+    fn managed_groups_exclude_non_proxy_candidates_and_preserve_dependencies() {
         let profile = Profile {
             urltest: true,
+            regions: vec![Region {
+                name: "All".into(),
+                pattern: ".*".into(),
+            }],
             ..Profile::default()
         };
         let nodes = vec![
-            json!({"type":"vless","tag":"node-vless"}),
+            json!({"type":"vless","tag":"node-vless","detour":"local-direct"}),
             json!({"type":"selector","tag":"subscription-group","outbounds":["node-vless"]}),
             json!({"type":"urltest","tag":"subscription-auto","outbounds":["node-vless"]}),
             json!({"type":"direct","tag":"local-direct"}),
             json!({"type":"block","tag":"blocked"}),
             json!({"type":"dns","tag":"dns-out"}),
+            json!({"type":"unrecognized","tag":"unknown-out"}),
         ];
 
-        let outbounds = strategy(&profile, &Preferences::default(), &nodes).unwrap();
-        let auto = outbounds
-            .iter()
-            .find(|outbound| outbound["tag"] == "auto")
-            .unwrap();
-        assert_eq!(auto["outbounds"], json!(["node-vless"]));
-
-        let proxy = outbounds
-            .iter()
-            .find(|outbound| outbound["tag"] == "proxy")
-            .unwrap();
+        let config = compile(
+            &Preferences::default(),
+            &profile,
+            templates(),
+            nodes.clone(),
+        )
+        .unwrap();
+        let outbounds = config["outbounds"].as_array().unwrap();
+        let members = |group: &str| {
+            &outbounds
+                .iter()
+                .find(|outbound| outbound["tag"] == group)
+                .unwrap()["outbounds"]
+        };
+        assert_eq!(members("auto"), &json!(["node-vless"]));
+        assert_eq!(members("All"), &json!(["node-vless"]));
         assert_eq!(
-            proxy["outbounds"],
-            json!([
-                "auto",
-                "node-vless",
-                "subscription-group",
-                "subscription-auto",
-                "local-direct",
-                "blocked",
-                "dns-out",
-                "direct"
-            ])
+            members("proxy"),
+            &json!(["auto", "All", "node-vless", "direct"])
         );
+        assert_eq!(&outbounds[..nodes.len()], nodes.as_slice());
+    }
+
+    #[test]
+    fn managed_groups_reject_an_import_without_proxy_candidates() {
+        let nodes = vec![json!({"type":"direct","tag":"local-direct"})];
+        let error = strategy(&Profile::default(), &Preferences::default(), &nodes).unwrap_err();
+        assert!(error.to_string().contains("No usable proxy outbounds"));
     }
 
     #[test]

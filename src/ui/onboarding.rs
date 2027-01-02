@@ -58,6 +58,9 @@ pub(super) struct Flow {
     pub(super) shell_env: Option<&'static str>,
     pub(super) mixed: Option<(SocketAddr, SocketAddr)>,
     pub(super) tun: bool,
+    pub(super) access_known: bool,
+    pub(super) running_lan: Option<bool>,
+    pub(super) running_port: Option<u16>,
     form: Import,
     dialog: Option<Dialog>,
     deferred: Option<Report>,
@@ -462,13 +465,19 @@ mod tests {
             )),
             tun: true,
         });
-        assert!(text(&mut app).contains("Mixed 0.0.0.0:3210"));
+        let rendered = text(&mut app);
+        assert!(rendered.contains("Mixed :3210"));
+        assert!(rendered.contains("LAN ON") && rendered.contains("TUN ON"));
+        assert!(!rendered.contains("0.0.0.0:3210"));
         assert!(
             matches!(press(&mut app,KeyCode::Char('c')),Action::CopyProxy(text) if text.contains("socks5h://127.0.0.1:3210") && !text.contains("0.0.0.0"))
         );
         assert!(text(&mut app).contains("export all_proxy="));
         press(&mut app, KeyCode::Esc);
         app.set_privacy(true);
+        let rendered = text(&mut app);
+        assert!(rendered.contains("LAN ON") && rendered.contains("TUN ON"));
+        assert!(!rendered.contains("127.0.0.1:3210"));
         assert!(matches!(
             press(&mut app, KeyCode::Char('c')),
             Action::Continue

@@ -2,9 +2,18 @@
 
 boxtui 是 Linux 和 WSL2 上的 sing-box 终端管理工具，让你从一条订阅链接开始，给一个 Shell 接入代理，或用 TUN 按规则接管系统流量。
 
-## 30 秒快速开始
+![boxtui 仪表盘，显示 TUN 状态、出站链、Shell 代理、实时流量和订阅配额](assets/dashboard.png)
 
-本文适用于 **v1.1.0**。请先用 `boxtui --version` 核对版本。v1.0.9 的节点页按 `T` 会整组测速，升级后 `T` 专用于 TUN，整组测速改为 `Alt+T`。
+<details>
+<summary>查看更多界面截图（使用模拟数据）</summary>
+
+![快速导入订阅](assets/quick-import.png)
+![浏览策略组、节点和延迟](assets/proxies.png)
+![配置校验失败时的诊断与恢复操作](assets/diagnostics.png)
+
+</details>
+
+## 30 秒快速开始
 
 在 Linux 或 WSL2 终端中用普通用户安装发行版。
 
@@ -12,9 +21,9 @@ boxtui 是 Linux 和 WSL2 上的 sing-box 终端管理工具，让你从一条�
 curl -qfsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/unkindledfire/singbox-tui/master/install.sh | sh
 ```
 
-1. **打开仪表盘。** 运行 `boxtui`。当前终端还找不到命令时，直接运行 `~/.local/bin/boxtui`。
-2. **导入并启动。** 按 `i`，粘贴订阅链接，按 `Enter`。名称可以留空。缺少 sing-box 时，确认下载稳定版，向导会继续校验节点、准备托管配置并启动内核。
-3. **让应用用上代理。** 看到 `Mixed` 监听地址后，按 `Ctrl+O` 在原终端打开代理 Shell，或按 `c` 复制命令到其他终端。想让不读取代理变量的应用也能接入，请看下方的 [TUN 模式](#tun-模式)。
+1. 运行 `boxtui`。找不到命令时，运行 `~/.local/bin/boxtui`。
+2. 按 `i` 粘贴订阅链接，按 `Enter`，名称可留空。按向导提示下载缺少的内核并启动。
+3. 仪表盘的 **Shell Proxy** 卡片出现操作提示后，按 `Ctrl+O` 打开代理 Shell，或按 `c` 复制命令到其他终端。应用不读取代理变量时，可使用 [TUN 模式](#tun-模式)。
 
 首次下载耗时取决于网络。快速导入默认不打开 TUN，也不向局域网开放代理。
 
@@ -39,14 +48,15 @@ sha256sum -c --ignore-missing SHA256SUMS &&
 在任意页面的浏览状态按 **`Ctrl+O`**，或在终端运行 **`boxtui shell`**，直接进入已设置三个代理变量的交互式子 Shell。在子 Shell 中执行 `exit` 或按 `Ctrl+D`，从 TUI 进入就回到原页面，从命令行进入就回到原 Shell。内核继续运行，父 Shell 和启动文件保持原样。
 
 ```text
-Mixed       127.0.0.1:2080 · 已验证
-Shell Env   未检测到代理变量
-            [c] Copy Env    [Ctrl+O] Spawn Proxy Shell
+Shell Proxy
+Shell Env  Unset
+[c] Copy Env
+[Ctrl+O] Spawn Proxy Shell
 ```
 
 `Shell Env` 只反映 boxtui 启动时继承的环境，会区分未设置、指向当前 Mixed、指向其他代理和部分设置。它无法读取其他终端后续执行的 `export`，也不会显示包含凭据的变量值。
 
-没有可验证的本机 Mixed 监听时，两个入口都会提示先启动内核或运行 Doctor。终端拦截快捷键时，可在 `:` 中搜索 `Spawn Proxy Shell`。
+顶栏显示 Mixed 端口。若卡片提示 `Mixed listener unverified`，请按 `F2` 检查本机监听。终端拦截快捷键时，可在 `:` 中搜索 `Spawn Proxy Shell`。
 
 请用启动托管内核的普通用户运行。CLI 需要交互终端和相同的数据目录。子 Shell 只继承本次会话的代理设置，boxtui 不会修改启动文件，使用 sudo 或 pkexec 启动时禁止进入代理 Shell。
 
@@ -56,7 +66,7 @@ Shell Env   未检测到代理变量
 
 若要给启动 boxtui 的父 Shell 设置代理，请先复制命令，按 `Esc` 关闭弹窗，再按 `q`、`Enter` 保留后台并退出，最后在父 Shell 中粘贴执行。
 
-以下示例假设仪表盘显示 `127.0.0.1:2080`。**实际地址和端口以复制结果为准。**
+以下示例使用 `127.0.0.1:2080`。**实际地址和端口以复制结果为准。**
 
 ```sh
 export http_proxy=http://127.0.0.1:2080
@@ -90,7 +100,16 @@ curl --noproxy '*' -I https://example.com
 
 **权限不足或通过 SSH 操作时**，按 `T` 打开授权向导。按 `F2` 检查设备和权限，或按 `Esc` 取消。托管模式需要能传给 sing-box 的 `CAP_NET_ADMIN`，请在本地控制台操作。远程切换默认路由可能中断管理连接。
 
-**可选的临时授权**使用管理员预先部署的 [systemd 服务](#用-systemd-保持服务运行)。服务配置独立于当前订阅。确认管理员准备的 `/etc/boxtui-core/config.json` 含一个 TUN 入站，且为标准 JSON。先停止托管内核，再按 `T`，选 `s` 使用 sudo 或 `p` 使用 pkexec，按 `y` 后由系统认证。检查路由提示，输入 `start`，验证网络后在 30 秒内输入 `yes`。未确认会停止服务。会话中断时，独立的 systemd 定时器会尝试在启动后约一分钟停止服务。可用 `F4` 查看结果或手动停止。
+临时授权启动的是独立服务。30 秒内未确认连通性，助手会停止服务。若会话中断，独立的 systemd 定时器会尝试在启动后约一分钟停止服务。按 `F4` 核对结果或手动停止。
+
+<details>
+<summary>可选的临时授权操作步骤</summary>
+
+1. 请管理员先部署 [systemd 服务](#用-systemd-保持服务运行) 和下方的授权助手。服务配置独立于当前订阅，确认 `/etc/boxtui-core/config.json` 为标准 JSON 且含一个 TUN 入站。
+2. 停止托管内核，按 `T`，选 `s` 使用 sudo 或 `p` 使用 pkexec。按 `y` 后由系统认证。
+3. 检查路由提示，输入 `start`。验证连通性后，在 30 秒内输入 `yes`。
+
+</details>
 
 <details>
 <summary>管理员安装可选授权助手</summary>
@@ -113,13 +132,13 @@ sudo install -o root -g root -m 0755 packaging/systemd/enable-tun /usr/local/lib
 
 | 我想做什么 | 操作 |
 | --- | --- |
-| `1` 仪表盘 | `i` 快速导入，`c` 复制代理命令，`T` 切换 TUN，`L` 切换局域网监听，`m` 切换出站模式 |
-| `2` 节点 | `Enter` 进入组或选择节点，`t` 测当前节点，`Alt+T` 确认后测整组，`o` 排序，`/` 筛选 |
-| `3` 配置 | 左栏 `a` 添加订阅、`R` 更新。右栏 `Enter` 应用、`p` 预览、`B` 回滚。`e` 编辑，`d` 删除 |
-| `4` 规则 | 左右切换路由、DNS 和入站，`Enter` 编辑对应模板 |
-| `5` 连接 | `/` 筛选，`d` 断开选中连接，`D` 批量确认断开，未筛选时为全部，`Space` 暂停刷新 |
-| `6` 日志 | `f` 切换级别，`/` 筛选，`Space` 暂停，`C` 复制匹配日志，`E` 导出 |
-| `7` 设置 | `Enter` 编辑或执行，`Space` 切换开关，`n` 编辑网络设置 |
+| `1` 仪表盘 | `i` 快速导入，`Ctrl+O` 打开代理 Shell，`c` 复制代理命令，`T` 切换 TUN，`L` 切换局域网监听，`m` 切换模式 |
+| `2` 节点 | `Enter` 打开组或选择成员。在成员列表按 `→` 浏览子组，`←` 返回。`t` 测单节点，`Alt+T` 确认后测整组，`o` 排序，`/` 筛选 |
+| `3` 配置 | 左栏 `a` 添加订阅、`Space` 启停订阅、`R` 更新。右栏 `Enter` 应用配置。`p` 预览当前配置，`B` 回滚，`e` 编辑，`d` 删除 |
+| `4` 规则 | `h/l` 切换路由、DNS 和入站，`R` 刷新控制器规则，`Enter` 编辑对应的本地模板 |
+| `5` 连接 | `Enter` 查看来源、进程、规则和完整链路，`Esc` 返回。`/` 筛选，`Space` 暂停刷新，`d` 断开选中连接，`D` 批量断开匹配项，未筛选时为全部 |
+| `6` 日志 | `Enter` 展开日志详情，`Esc` 返回。`f` 切换级别，`w` 筛选警告，`/` 搜索，`Space` 暂停，`C` 复制匹配日志，`E` 导出 |
+| `7` 设置 | `Enter` 编辑或执行，`Space` 切换开关，`n` 打开网络表单。涉及 TUN 的变更需确认，按 `Enter` 取消 |
 | 管理内核 | `s` 启动，`x` 停止，`r` 重启，`v` 校验，`F2` 自检，`F8` 隐私打码 |
 | 保存表单 | 单行按 `Enter`。多行按 `Alt+S`，或 `Tab` 聚焦 Save 后按 `Enter`。敏感表单可继续按 `Tab` 聚焦 Reveal / Hide |
 
@@ -135,14 +154,18 @@ sudo install -o root -g root -m 0755 packaging/systemd/enable-tun /usr/local/lib
 - `q` 弹窗会显示真实 PID 和已验证的端口。默认高亮保留后台，只有显式按 `x` 才会停止内核。以下为托管模式示例。
 
 ```text
-sing-box   PID 2468   Mixed 127.0.0.1:2080   TUN Off
+sing-box · PID 2468   Mixed 127.0.0.1:2080   TUN Off
 
 ▶ [Enter/b] Detach to Background (Keep Running)
-  [x]         Stop Kernel & Quit
-  [Esc]       Cancel
+  [x] Stop kernel & quit
+  [Esc] Cancel
 ```
 
 ## 进阶与诊断
+
+顶栏的 `TUN`、`LAN` 和 `Mixed` 描述内核运行状态，无法确认时会显示 `?` 或 `—`。`LAN` 控制 Mixed 代理监听范围。控制器使用独立的监听地址，请在设置页查看 `Control API` 和 `API secret` 状态。
+
+在 `4` 规则页，`Running config` 按顺序列出路由规则、规则集和最终兜底出站 `final`。`Controller · /rules` 单独展示控制器返回的条目。规则集标注 `load unknown` 表示当前无法确认加载状态。
 
 ### 连不上时，先确认哪一步失败
 
@@ -166,6 +189,8 @@ Doctor 只读检查内核身份、运行归属、TUN 权限、网段和监听端
 <summary>使用多份配置或已有的 sing-box JSON</summary>
 
 快速导入优先使用托管的 `Default`，遇到同名原生配置时保留原文件。需要不同节点组合时，在 `3` 配置页右栏按 `a` 新建 Profile，按 `e` 编辑订阅选择和分组。
+
+订阅节点数只统计筛选后的代理节点。托管配置保留上游策略组和出站依赖，自动生成的分组只从代理节点中选取成员。`proxy` 还可包含托管的 `auto`、区域组和 `direct`。订阅没有返回配额时，仪表盘显示 `Quota N/A`。
 
 已有原生配置可运行 `boxtui --config ./config.json`。需要回到快速导入时，省略 `--config` 再启动。修改路由、DNS 和入站时，优先编辑源文件或模板，避免直接修改运行快照。
 
@@ -232,3 +257,10 @@ boxtui uninstall
 卸载会核对并停止当前用户的托管内核。安装脚本安装的版本会移除程序、安装记录、可确认归属且未经改动的 `~/.config/boxtui/path.sh`，以及 Shell 启动文件中由 boxtui 写入的 PATH 标记块。Debian 包交由包管理器处理。独立 systemd 服务由管理员另行维护。
 
 **同时删除默认配置和数据**　执行 `boxtui uninstall --purge`，核对路径后再次输入 `purge`。此操作会删除默认目录中的订阅和配置。自定义 `--data-dir` 目录不会被递归清理。
+
+<details>
+<summary>从 v1.0.9 升级的键位迁移提示</summary>
+
+从 v1.1.0 起，大写 `T` 在各页浏览状态下专用于 TUN。原先在节点页使用的整组测速改为 `Alt+T`，单节点测速仍用小写 `t`。运行 `boxtui --version` 可核对已安装的版本。
+
+</details>

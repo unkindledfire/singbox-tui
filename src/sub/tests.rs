@@ -290,17 +290,47 @@ fn usage_header_handles_extensions_overflow_and_unlimited_values() {
     assert_eq!(
         Usage::parse("upload=11; download=29; total=100; expire=1700000000; extra=2"),
         Some(Usage {
-            upload: 11,
-            download: 29,
+            upload: Some(11),
+            download: Some(29),
             total: Some(100),
             expire: Some(1700000000)
         }),
     );
     assert_eq!(
         Usage::parse("Total=0; expire=0; upload=18446744073709551616"),
-        Some(Usage::default()),
+        Some(Usage {
+            expire: Some(0),
+            ..Usage::default()
+        }),
     );
     assert_eq!(Usage::parse("x=100; broken; total=unknown"), None);
+}
+
+#[test]
+fn outbound_counts_separate_roles_and_honor_filters() {
+    let source = Subscription {
+        exclude: Some("^exclude".into()),
+        prefix: "Lab ".into(),
+        nodes: vec![
+            json!({"type":"trojan","tag":"Proxy"}),
+            json!({"type":"vless","tag":"exclude me"}),
+            json!({"type":"selector","tag":"Strategy","outbounds":["Proxy"]}),
+            json!({"type":"direct","tag":"Local"}),
+            json!({"type":"custom","tag":"Custom"}),
+        ],
+        ..Subscription::default()
+    };
+    assert_eq!(
+        source.outbound_counts().unwrap(),
+        OutboundCounts {
+            proxies: 1,
+            groups: 1,
+            builtins: 1,
+            unknown: 1
+        }
+    );
+    let outbounds = source.outbounds().unwrap();
+    assert_eq!(outbounds[1]["outbounds"], json!(["Lab Proxy"]));
 }
 
 #[tokio::test]

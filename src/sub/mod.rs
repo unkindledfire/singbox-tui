@@ -82,8 +82,8 @@ impl Default for Subscription {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct Usage {
-    pub upload: u64,
-    pub download: u64,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
     pub total: Option<u64>,
     pub expire: Option<u64>,
 }
@@ -100,15 +100,58 @@ impl Usage {
                 continue;
             };
             match key.trim().to_ascii_lowercase().as_str() {
-                "upload" => usage.upload = value,
-                "download" => usage.download = value,
+                "upload" => usage.upload = Some(value),
+                "download" => usage.download = Some(value),
                 "total" => usage.total = (value != 0).then_some(value),
-                "expire" => usage.expire = (value != 0).then_some(value),
+                "expire" => usage.expire = Some(value),
                 _ => continue,
             }
             found = true;
         }
         found.then_some(usage)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutboundKind {
+    Proxy,
+    Group,
+    Builtin,
+    Unknown,
+}
+
+pub(crate) fn outbound_kind(outbound: &Value) -> OutboundKind {
+    match outbound["type"].as_str() {
+        Some(
+            "anytls" | "http" | "hysteria" | "hysteria2" | "naive" | "shadowtls" | "shadowsocks"
+            | "socks" | "ssh" | "tor" | "trojan" | "tuic" | "vless" | "vmess" | "wireguard",
+        ) => OutboundKind::Proxy,
+        Some("selector" | "urltest" | "group" | "fallback" | "loadbalance") => OutboundKind::Group,
+        Some("direct" | "block" | "dns") => OutboundKind::Builtin,
+        _ => OutboundKind::Unknown,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutboundCounts {
+    pub proxies: usize,
+    pub groups: usize,
+    pub builtins: usize,
+    pub unknown: usize,
+}
+
+impl OutboundCounts {
+    pub fn from_outbounds<'a>(outbounds: impl IntoIterator<Item = &'a Value>) -> Self {
+        let mut counts = Self::default();
+        for node in outbounds {
+            match outbound_kind(node) {
+                OutboundKind::Proxy => counts.proxies += 1,
+                OutboundKind::Group => counts.groups += 1,
+                OutboundKind::Builtin => counts.builtins += 1,
+                OutboundKind::Unknown => counts.unknown += 1,
+            }
+        }
+        counts
     }
 }
 
@@ -354,11 +397,7 @@ impl Store {
 
     pub fn active_outbounds(&self, selected: &[String]) -> Result<Vec<Value>> {
         let mut nodes = self.local_nodes.clone();
-        for source in self.subscriptions.iter().filter(|source| {
-            source.enabled
-                && !source.needs_validation
-                && (selected.is_empty() || selected.contains(&source.name))
-        }) {
+        for source in self.active_subscriptions(selected) {
             nodes.extend(source.outbounds()?);
         }
         let mut tags = HashSet::new();
@@ -370,6 +409,17 @@ impl Store {
             );
         }
         Ok(nodes)
+    }
+
+    pub(crate) fn active_subscriptions<'a>(
+        &'a self,
+        selected: &'a [String],
+    ) -> impl Iterator<Item = &'a Subscription> {
+        self.subscriptions.iter().filter(|source| {
+            source.enabled
+                && !source.needs_validation
+                && (selected.is_empty() || selected.contains(&source.name))
+        })
     }
 }
 
@@ -549,6 +599,36 @@ impl Subscription {
     }
 
     pub fn outbounds(&self) -> Result<Vec<Value>> {
+        let tags = self.filtered_tags()?;
+        let mut nodes = Vec::new();
+        for node in &self.nodes {
+            let tag = node["tag"]
+                .as_str()
+                .context("missing subscription outbound tag")?;
+            let Some(Some(renamed)) = tags.get(tag) else {
+                continue;
+            };
+            let mut node = node.clone();
+            node["tag"] = Value::String(renamed.clone());
+            rewrite_references(&mut node, &tags)?;
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    pub(crate) fn outbound_counts(&self) -> Result<OutboundCounts> {
+        let tags = self.filtered_tags()?;
+        Ok(OutboundCounts::from_outbounds(self.nodes.iter().filter(
+            |node| {
+                node["tag"]
+                    .as_str()
+                    .and_then(|tag| tags.get(tag))
+                    .is_some_and(Option::is_some)
+            },
+        )))
+    }
+
+    fn filtered_tags(&self) -> Result<HashMap<&str, Option<String>>> {
         let include = pattern(self.include.as_deref())?;
         let exclude = pattern(self.exclude.as_deref())?;
         let kept = |tag: &str| {
@@ -569,20 +649,7 @@ impl Subscription {
             );
         }
 
-        let mut nodes = Vec::new();
-        for node in &self.nodes {
-            let tag = node["tag"]
-                .as_str()
-                .context("missing subscription outbound tag")?;
-            let Some(Some(renamed)) = tags.get(tag) else {
-                continue;
-            };
-            let mut node = node.clone();
-            node["tag"] = Value::String(renamed.clone());
-            rewrite_references(&mut node, &tags)?;
-            nodes.push(node);
-        }
-        Ok(nodes)
+        Ok(tags)
     }
 }
 

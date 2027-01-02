@@ -100,6 +100,7 @@ pub enum NoticeLevel {
 #[derive(Debug)]
 pub enum Event {
     DetachAvailable(bool),
+    RunningSummary(crate::config::summary::RunningSummary),
     Access {
         mixed: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
         tun: bool,
@@ -732,6 +733,10 @@ impl Supervisor {
         let Some(config) = kernel::read_native_json(&rendered.bytes) else {
             return;
         };
+        self.emit(Event::RunningSummary(
+            crate::config::summary::RunningSummary::from_config(&config),
+        ))
+        .await;
         let tun = config["inbounds"]
             .as_array()
             .is_some_and(|list| list.iter().any(|i| i["type"] == "tun"));

@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 mod compatibility;
 mod network;
 pub mod profiles;
+pub mod summary;
 
 pub use compatibility::{KernelVersion, migration_warnings};
 pub use network::NetworkSettings;

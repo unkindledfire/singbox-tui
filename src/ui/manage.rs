@@ -2,7 +2,7 @@ mod settings;
 
 pub(super) use settings::draw_settings;
 
-use std::{borrow::Cow, path::Path};
+use std::borrow::Cow;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Clear, Gauge, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::{
@@ -23,9 +23,7 @@ use crate::{
 use super::{
     actions::Id,
     app::{Action, App, Hit, HitMap, Page, display_text},
-    design::{
-        EmptyState, Hint, Theme, focus_panel, focus_row, home_path, middle_elide, panel, toggle,
-    },
+    design::{EmptyState, Hint, Theme, focus_panel, focus_row, home_path, middle_elide, panel},
     runtime::{Cursor, bytes},
     view::{centered, column, elide},
 };
@@ -75,7 +73,7 @@ pub(super) enum FormKind {
     Subscription(Option<usize>),
     Local,
     Profile,
-    Network,
+    Network(Box<crate::config::NetworkSettings>),
 }
 
 #[derive(Default)]
@@ -426,7 +424,26 @@ impl Management {
                             }
                             FormKind::Local => Command::ImportLocal(text),
                             FormKind::Profile => Command::CreateProfile(text.trim().to_owned()),
-                            FormKind::Network => Command::SetNetwork(text),
+                            FormKind::Network(expected) => {
+                                let Ok(next) = toml::from_str(&text) else {
+                                    self.modal = Some(Modal::Form {
+                                        title: "Invalid network settings TOML · review fields"
+                                            .into(),
+                                        input: FormInput {
+                                            cursor: text.len(),
+                                            text,
+                                        },
+                                        kind: FormKind::Network(expected),
+                                        focus: Focus::Text,
+                                        masked: false,
+                                    });
+                                    return Some(Action::Continue);
+                                };
+                                Command::SetNetwork {
+                                    expected,
+                                    next: Box::new(next),
+                                }
+                            }
                         };
                         return Some(Action::Manage(command));
                     }
@@ -635,26 +652,23 @@ fn draw_subscriptions(frame: &mut Frame<'_>, area: Rect, view: &mut Management, 
         return;
     }
 
-    let [list, quota, status] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(u16::from(pane.height >= 3)),
-        Constraint::Length(u16::from(pane.height >= 5)),
-    ])
-    .areas(pane);
+    let (list, overview) = split_profile_pane(pane);
     let range = view
         .subscriptions
         .window(view.snapshot.subscriptions.len(), list.height);
     for (row, index) in range.enumerate() {
         hits.row(list, row, Hit::Subscription(index));
         let sub = &view.snapshot.subscriptions[index];
-        let nodes = if sub.needs_validation {
+        let nodes = if sub.filter_error {
+            "Filter error".to_owned()
+        } else if sub.needs_validation {
             format!("{} pending", sub.nodes)
         } else {
             format!("{} nodes", sub.nodes)
         };
         let line = summary_row(
             visible(&sub.name, view.snapshot.privacy_mask),
-            if sub.enabled { "●" } else { "○" },
+            if sub.enabled { "[x]" } else { "[ ]" },
             if sub.enabled { Theme::OK } else { Theme::MUTED },
             &nodes,
             list.width,
@@ -670,31 +684,27 @@ fn draw_subscriptions(frame: &mut Frame<'_>, area: Rect, view: &mut Management, 
     }
 
     if let Some(sub) = view.selected_subscription() {
+        let state = if sub.needs_validation {
+            "Pending validation"
+        } else if sub.enabled {
+            "Enabled"
+        } else {
+            "Disabled"
+        };
+        let name = visible(&sub.name, view.snapshot.privacy_mask);
+        let updated = subscription_status(sub, overview.width, time::OffsetDateTime::now_utc());
+        let [_, _, _, quota, _] = Layout::vertical([Constraint::Length(1); 5]).areas(overview);
+        draw_profile_details(
+            frame,
+            overview,
+            [
+                format!("{name} · {state}"),
+                subscription_counts(sub),
+                String::new(),
+                updated,
+            ],
+        );
         draw_quota_gauge(frame, quota, sub);
-        let updated = timestamp(sub.updated_at).map_or_else(
-            || "Never updated".into(),
-            |time| {
-                format!(
-                    "Updated {:02}-{:02} {:02}:{:02}Z",
-                    time.month() as u8,
-                    time.day(),
-                    time.hour(),
-                    time.minute()
-                )
-            },
-        );
-        let mut expiration = expiry(sub.expire);
-        if expiration.cell_width() + 3 + updated.cell_width() > status.width {
-            expiration =
-                expiry_date(sub.expire).map_or_else(|| "No expiry".into(), |date| date.to_string());
-        }
-        frame.render_widget(
-            Line::styled(
-                elide(&format!("{expiration} · {updated}"), status.width),
-                Theme::LABEL,
-            ),
-            status,
-        );
     }
 }
 
@@ -710,11 +720,7 @@ fn draw_profile_list(frame: &mut Frame<'_>, area: Rect, view: &mut Management, h
         .draw(frame, pane);
         return;
     }
-    let [list, overview] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(if pane.height >= 6 { 2 } else { 0 }),
-    ])
-    .areas(pane);
+    let (list, overview) = split_profile_pane(pane);
     let range = view
         .profiles
         .window(view.snapshot.profiles.len(), list.height);
@@ -744,16 +750,101 @@ fn draw_profile_list(frame: &mut Frame<'_>, area: Rect, view: &mut Management, h
     }
 
     if let Some(profile) = view.selected_profile() {
-        let path = Path::new(&view.snapshot.data_dir)
-            .join("profiles")
-            .join(format!("{}.toml", profile.name));
-        let path = visible(&home_path(&path), view.snapshot.privacy_mask);
-        let lines = vec![
-            Line::styled("─".repeat(usize::from(overview.width)), Theme::MUTED),
-            Line::styled(middle_elide(&path, overview.width), Theme::LABEL),
-        ];
-        frame.render_widget(Paragraph::new(lines), overview);
+        let private = view.snapshot.privacy_mask;
+        let path = visible(&home_path(&profile.path), private);
+        let name = visible(&profile.name, private);
+        let (sources, modes) = profile.details.as_ref().map_or_else(
+            || ("Details unavailable".into(), "—".to_owned()),
+            |details| {
+                let nodes = details.nodes.map_or_else(
+                    || "Nodes N/A".into(),
+                    |count| format!("{count} {}", if count == 1 { "node" } else { "nodes" }),
+                );
+                let names = details
+                    .subscriptions
+                    .iter()
+                    .map(|name| visible(name, private))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sources = if names.is_empty() {
+                    format!("{nodes} · No subscriptions")
+                } else {
+                    format!("{nodes} · Subs: {names}")
+                };
+                let inbounds = if profile.raw {
+                    visible(&details.inbounds, private)
+                } else {
+                    details.inbounds.clone()
+                };
+                let modes = if details.routing == details.dns {
+                    format!("Route/DNS: {} · In: {inbounds}", details.routing)
+                } else {
+                    format!(
+                        "Route: {} · DNS: {} · In: {inbounds}",
+                        details.routing, details.dns
+                    )
+                };
+                (sources, modes)
+            },
+        );
+        draw_profile_details(
+            frame,
+            overview,
+            [
+                format!("{name} · {}", profile_kind(profile)),
+                sources,
+                modes,
+                middle_elide(&path, overview.width),
+            ],
+        );
     }
+}
+
+fn split_profile_pane(area: Rect) -> (Rect, Rect) {
+    let [list, details] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(if area.height >= 7 { 5 } else { 0 }),
+    ])
+    .areas(area);
+    (list, details)
+}
+
+fn draw_profile_details(frame: &mut Frame<'_>, area: Rect, details: [String; 4]) {
+    if area.is_empty() {
+        return;
+    }
+    let mut lines = vec![Line::styled(
+        "─".repeat(usize::from(area.width)),
+        Theme::MUTED,
+    )];
+    lines.extend(
+        details
+            .iter()
+            .map(|text| Line::styled(elide(text, area.width), Theme::LABEL)),
+    );
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn subscription_counts(sub: &SubscriptionSummary) -> String {
+    if sub.filter_error {
+        return "Unable to count filtered outbounds".into();
+    }
+    let mut counts = format!(
+        "{} {}",
+        sub.nodes,
+        if sub.nodes == 1 { "node" } else { "nodes" }
+    );
+    for (count, singular, plural) in [
+        (sub.groups, "group", "groups"),
+        (sub.builtins, "built-in", "built-ins"),
+        (sub.unknown, "unknown", "unknown"),
+    ] {
+        if count > 0 {
+            let name = if count == 1 { singular } else { plural };
+            counts.push_str(&format!(" · {count} {name}"));
+        }
+    }
+    counts
 }
 
 fn profile_kind(profile: &ProfileSummary) -> &'static str {
@@ -807,38 +898,110 @@ fn draw_quota_gauge(frame: &mut Frame<'_>, area: Rect, sub: &SubscriptionSummary
         return;
     }
     let label = elide(&quota_label(sub), area.width);
-    if let Some(total) = sub.total.filter(|total| *total > 0) {
-        let ratio = (sub.used as f64 / total as f64).min(1.0);
-        let color = quota_color(ratio);
-        frame.render_widget(
-            Gauge::default()
-                .ratio(ratio)
-                .label(label)
-                .gauge_style(color),
-            area,
-        );
+    if let Some((used, total)) = quota_amounts(sub) {
+        let ratio = (used as f64 / total as f64).min(1.0);
+        // Keep the label off the fill so its contrast never depends on usage.
+        let width = area.width.saturating_sub(label.cell_width() + 1);
+        let mut line = Line::default();
+        if width > 0 {
+            line = quota_meter(width, ratio);
+            line.push_span(" ");
+        }
+        line.push_span(Span::styled(label, quota_color(ratio)));
+        frame.render_widget(line, area);
     } else {
         frame.render_widget(Line::styled(label, Theme::LABEL), area);
     }
 }
 
-fn quota_label(sub: &SubscriptionSummary) -> String {
-    let remaining = sub.total.map_or_else(
-        || "unknown".into(),
-        |total| bytes(total.saturating_sub(sub.used)),
-    );
-    format!("{} used  ·  {remaining} left", bytes(sub.used))
+fn quota_meter(width: u16, ratio: f64) -> Line<'static> {
+    let filled = (f64::from(width) * ratio).round() as usize;
+    Line::from(vec![
+        Span::styled("█".repeat(filled), quota_color(ratio)),
+        Span::styled("─".repeat(usize::from(width) - filled), Theme::MUTED),
+    ])
 }
 
-fn expiry(timestamp: Option<u64>) -> String {
-    expiry_date(timestamp).map_or_else(
-        || "No expiry reported".into(),
-        |date| format!("Expires {date}"),
+fn quota_label(sub: &SubscriptionSummary) -> String {
+    match (sub.used, quota_amounts(sub), sub.total) {
+        (_, Some((used, total)), _) => {
+            format!(
+                "{} used · {} left",
+                bytes(used),
+                bytes(total.saturating_sub(used))
+            )
+        }
+        (Some(used), _, _) => format!("{} used · Total N/A", bytes(used)),
+        (None, _, Some(total)) => format!("{} total · Used N/A", bytes(total)),
+        _ => "Quota N/A".into(),
+    }
+}
+
+fn quota_amounts(sub: &SubscriptionSummary) -> Option<(u64, u64)> {
+    Some((sub.used?, sub.total.filter(|&total| total > 0)?))
+}
+
+fn expiry(expire: Option<u64>) -> String {
+    if expire == Some(0) {
+        return "No expiry".into();
+    }
+    timestamp(expire).map_or_else(
+        || "Expiry N/A".into(),
+        |expiration| format!("Expires {}", expiration.date()),
     )
 }
 
-fn expiry_date(timestamp: Option<u64>) -> Option<time::Date> {
-    self::timestamp(timestamp).map(|date| date.date())
+fn compact_quota(sub: &SubscriptionSummary, width: u16) -> String {
+    let quota = quota_label(sub);
+    let status = expiry(sub.expire);
+    let status = status.strip_prefix("Expires ").unwrap_or(&status);
+    let detail = format!("{quota} · {status}");
+    if detail.cell_width() <= width {
+        return detail;
+    }
+    if let Some((used, total)) = quota_amounts(sub) {
+        let remaining = bytes(total.saturating_sub(used));
+        let detail = format!("{remaining} left · {status}");
+        if detail.cell_width() <= width {
+            return detail;
+        }
+        return format!("{remaining} left");
+    }
+    quota
+}
+
+fn relative_update(updated: Option<u64>, now: time::OffsetDateTime) -> String {
+    let Some(updated) = timestamp(updated) else {
+        return "Never updated".into();
+    };
+    let seconds = (now - updated).whole_seconds();
+    if seconds < -60 {
+        return format!("Updated {}", updated.date());
+    }
+    match seconds {
+        86_400.. => format!("Updated {}d ago", seconds / 86_400),
+        3_600.. => format!("Updated {}h ago", seconds / 3_600),
+        60.. => format!("Updated {}m ago", seconds / 60),
+        _ => "Updated just now".into(),
+    }
+}
+
+fn subscription_status(sub: &SubscriptionSummary, width: u16, now: time::OffsetDateTime) -> String {
+    let updated = relative_update(sub.updated_at, now);
+    let expiry = expiry(sub.expire);
+    let full = format!("{updated} · {expiry}");
+    if full.cell_width() <= width {
+        return full;
+    }
+    let updated = updated.strip_prefix("Updated ").unwrap_or(&updated);
+    let compact = format!("{updated} · {expiry}");
+    if compact.cell_width() <= width {
+        return compact;
+    }
+    if let Some(date) = expiry.strip_prefix("Expires ") {
+        return format!("{updated} · Exp {date}");
+    }
+    compact
 }
 
 fn timestamp(timestamp: Option<u64>) -> Option<time::OffsetDateTime> {
@@ -856,51 +1019,46 @@ pub(super) fn draw_overview(frame: &mut Frame<'_>, area: Rect, snapshot: &Snapsh
         return;
     }
 
-    let rows_per_entry = if usize::from(inner.height) / 2 >= count {
-        2
-    } else {
-        1
-    };
-    let visible_count = (inner.height / rows_per_entry) as usize;
-    for (index, sub) in enabled.take(visible_count).enumerate() {
-        let y = inner.y + index as u16 * rows_per_entry;
+    let mut extra_rows = usize::from(inner.height).saturating_sub(count);
+    let mut y = inner.y;
+    for sub in enabled {
+        if y >= inner.bottom() {
+            break;
+        }
         let label = Rect::new(inner.x, y, inner.width, 1);
         let name = visible(&sub.name, snapshot.privacy_mask);
-        if rows_per_entry == 2 {
-            let date =
-                expiry_date(sub.expire).map_or_else(|| "No expiry".into(), |date| date.to_string());
-            let line = summary_row(name, "●", Theme::OK, &date, inner.width);
+        let amounts = quota_amounts(sub);
+        if extra_rows > 0 && amounts.is_some() {
+            let line = summary_row(name, "●", Theme::OK, &expiry(sub.expire), inner.width);
             frame.render_widget(line, label);
             draw_quota_gauge(frame, Rect::new(inner.x, y + 1, inner.width, 1), sub);
+            extra_rows -= 1;
+            y += 2;
         } else {
-            // Keep the expiry and remaining quota visible even with many sources.
-            let remaining = sub.total.map_or_else(
-                || "unknown".into(),
-                |total| bytes(total.saturating_sub(sub.used)),
-            );
-            let date = expiry_date(sub.expire).map_or_else(|| "—".into(), |date| date.to_string());
-            let detail = format!("{remaining}  {date}");
-            let meter = inner.width.saturating_sub(detail.cell_width() + 10).min(9);
-            let text_width = inner.width.saturating_sub(meter + 1);
+            let text = compact_quota(sub, inner.width.saturating_sub(9));
+            let meter = if amounts.is_some() {
+                inner.width.saturating_sub(text.cell_width() + 12).min(9)
+            } else {
+                0
+            };
+            let text_width = inner.width.saturating_sub(meter + u16::from(meter > 0));
             frame.render_widget(
-                summary_row(name, "", Theme::LABEL, &detail, text_width),
+                summary_row(name, "●", Theme::OK, &text, text_width),
                 Rect {
                     width: text_width,
                     ..label
                 },
             );
             if meter > 0
-                && let Some(total) = sub.total.filter(|&n| n > 0)
+                && let Some((used, total)) = amounts
             {
-                let ratio = (sub.used as f64 / total as f64).min(1.0);
+                let ratio = (used as f64 / total as f64).min(1.0);
                 frame.render_widget(
-                    Gauge::default()
-                        .ratio(ratio)
-                        .label("")
-                        .gauge_style(quota_color(ratio)),
+                    quota_meter(meter, ratio),
                     Rect::new(inner.right() - meter, y, meter, 1),
                 );
             }
+            y += 1;
         }
     }
 }
@@ -994,7 +1152,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                 .take(usize::from(body.height))
                 .map(|(index, line)| {
                     let style = focus_row(index == row && *focus == Focus::Text, true);
-                    let private_network = privacy_mask && matches!(kind, FormKind::Network);
+                    let private_network = privacy_mask && matches!(kind, FormKind::Network(_));
                     let contents = if private_network && !plain_network_setting(line) {
                         let key = line.split_once('=').map(|(key, _)| key.trim());
                         if key == Some("tun_addresses") {
@@ -1139,17 +1297,10 @@ fn masked_line(line: &str) -> String {
 }
 
 pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let data = &app.management.snapshot;
-    let mode = app
-        .runtime
-        .mode
-        .as_ref()
-        .map_or_else(|| "—".into(), ToString::to_string);
-    let port = if data.mixed_port == 0 {
-        "—".into()
-    } else {
-        data.mixed_port.to_string()
-    };
+    let inner = panel(frame, area, " Network ");
+    if inner.is_empty() {
+        return;
+    }
     let outbound = app.runtime.outbound_chain().map_or_else(
         || "—".into(),
         |chain| {
@@ -1169,33 +1320,39 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         Theme::TEXT
     };
-    let inner = panel(frame, area, " Network ");
-    let label_width = (inner.width / 2).min(15);
-    let (proxy_label, proxy) = if cfg!(windows) {
-        ("System proxy", Line::from(toggle(data.system_proxy)))
-    } else {
-        let status = if app.privacy_mask {
-            privacy::HIDDEN
-        } else {
-            app.flow.shell_env.unwrap_or("Unverified")
-        };
-        ("Shell Env", Line::raw(status))
+    let label = "Outbound  ";
+    let width = inner.width.saturating_sub(label.cell_width());
+    let line = Line::from(vec![
+        Span::styled(label, Theme::LABEL),
+        Span::styled(middle_elide(&outbound, width), outbound_color),
+    ]);
+    frame.render_widget(line, inner);
+    if inner.height < 3 {
+        return;
+    }
+    let Some((total, counts)) = &app.runtime.outbound_counts else {
+        return;
     };
-    let rows = [
-        ("Mode", Line::raw(mode)),
-        ("Outbound", Line::styled(outbound, outbound_color)),
-        ("Mixed port", Line::raw(port)),
-        ("LAN", Line::from(toggle(data.lan))),
-        ("TUN", Line::from(toggle(data.tun))),
-        (proxy_label, proxy),
-    ];
-    for (index, (label, mut value)) in rows.into_iter().take(inner.height.into()).enumerate() {
-        value
-            .spans
-            .insert(0, Span::styled(column(label, label_width), Theme::LABEL));
+    let stale = if app.runtime.stale() { " · stale" } else { "" };
+    let title = format!("Connections by outbound ({total}){stale}");
+    frame.render_widget(
+        Line::styled(elide(&title, inner.width), Theme::LABEL),
+        Rect::new(inner.x, inner.y + 2, inner.width, 1),
+    );
+    for (row, (tag, count)) in counts
+        .iter()
+        .take(usize::from(inner.height - 3))
+        .enumerate()
+    {
+        let name = if app.privacy_mask {
+            privacy::mask(tag)
+        } else {
+            tag.clone()
+        };
+        let line = summary_row(name, "·", Theme::MUTED, &count.to_string(), inner.width);
         frame.render_widget(
-            value,
-            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+            line,
+            Rect::new(inner.x, inner.y + 3 + row as u16, inner.width, 1),
         );
     }
 }
@@ -1203,6 +1360,118 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
 #[cfg(test)]
 mod tests {
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn quota_labels_distinguish_missing_and_measured_zero() {
+        let mut sub = SubscriptionSummary::default();
+        assert_eq!(quota_label(&sub), "Quota N/A");
+        assert_eq!(expiry(sub.expire), "Expiry N/A");
+        assert_eq!(expiry(Some(0)), "No expiry");
+        assert_eq!(compact_quota(&sub, 30), "Quota N/A · Expiry N/A");
+
+        sub.used = Some(0);
+        assert_eq!(quota_label(&sub), "0 B used · Total N/A");
+        assert_eq!(quota_amounts(&sub), None);
+
+        sub.total = Some(1024);
+        assert_eq!(quota_label(&sub), "0 B used · 1.0 KiB left");
+        assert_eq!(quota_amounts(&sub), Some((0, 1024)));
+        assert_eq!(quota_meter(4, 0.0).to_string(), "────");
+        assert_eq!(quota_meter(4, 0.25).to_string(), "█───");
+        assert_eq!(quota_meter(4, 1.0).to_string(), "████");
+
+        sub.used = Some(1025);
+        assert_eq!(quota_label(&sub), "1.0 KiB used · 0 B left");
+    }
+
+    #[test]
+    fn profile_status_uses_relative_update_time_and_all_outbound_roles() {
+        let now = timestamp(Some(200_000)).unwrap();
+        assert_eq!(relative_update(Some(27_200), now), "Updated 2d ago");
+        assert_eq!(relative_update(None, now), "Never updated");
+        let sub = SubscriptionSummary {
+            nodes: 1,
+            groups: 12,
+            builtins: 1,
+            unknown: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            subscription_counts(&sub),
+            "1 node · 12 groups · 1 built-in · 1 unknown"
+        );
+        let status = subscription_status(
+            &SubscriptionSummary {
+                updated_at: Some(2_000_000),
+                expire: Some(1_893_456_000),
+                ..sub
+            },
+            31,
+            now,
+        );
+        assert!(status.ends_with("2030-01-01"));
+        assert!(status.cell_width() <= 31);
+    }
+
+    #[test]
+    fn profile_details_render_at_each_supported_terminal_size() {
+        use crate::management::ProfileDetails;
+
+        let mut view = Management::default();
+        view.snapshot.subscriptions.push(SubscriptionSummary {
+            name: "atlas.example".into(),
+            enabled: true,
+            nodes: 1,
+            groups: 2,
+            ..Default::default()
+        });
+        view.snapshot.profiles.push(ProfileSummary {
+            name: "Tunnel".into(),
+            path: "profiles/Tunnel.toml".into(),
+            details: Some(ProfileDetails {
+                subscriptions: vec!["atlas.example".into()],
+                nodes: Some(1),
+                routing: "Shared",
+                dns: "Shared",
+                inbounds: "Mixed + TUN".into(),
+            }),
+            ..Default::default()
+        });
+        for (width, height) in [(80, 24), (120, 32), (160, 45)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for private in [false, true] {
+                view.snapshot.privacy_mask = private;
+                terminal
+                    .draw(|frame| {
+                        draw_profiles(frame, frame.area(), &mut view, &mut HitMap::default());
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let rendered = (0..height)
+                    .map(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for expected in [
+                    "[x]",
+                    "1 node · 2 groups",
+                    "Quota N/A",
+                    "Shared",
+                    "Mixed + TUN",
+                ] {
+                    assert!(
+                        rendered.contains(expected),
+                        "{expected} missing in {width}x{height}"
+                    );
+                }
+                assert_eq!(rendered.contains("atlas.example"), !private);
+                assert_eq!(rendered.contains("Tunnel.toml"), !private);
+            }
+        }
+    }
 
     fn modal_frame(width: u16, height: u16, view: &Management) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1270,10 +1539,10 @@ mod tests {
         assert!(!frame.contains("198.18.10.1"));
         assert!(!frame.contains("Ctrl+O"));
         let action = view.modal_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
-        let Some(Action::Manage(Command::SetNetwork(text))) = action else {
+        let Some(Action::Manage(Command::SetNetwork { next, .. })) = action else {
             panic!("Expected typed network settings");
         };
-        let actual: crate::config::NetworkSettings = toml::from_str(&text).unwrap();
+        let actual = *next;
         assert_eq!(actual, view.snapshot.network);
     }
 
@@ -1471,7 +1740,7 @@ mod tests {
         assert!(matches!(
             view.modal,
             Some(Modal::Form {
-                kind: FormKind::Network,
+                kind: FormKind::Network(_),
                 ..
             })
         ));
@@ -1481,9 +1750,7 @@ mod tests {
         view.key(Page::Settings, KeyCode::Down, &mut None, 0);
         assert!(matches!(
             view.key(Page::Settings, KeyCode::Char(' '), &mut None, 0),
-            Action::Manage(Command::ToggleTunOption(
-                crate::management::TunOption::AutoRoute
-            ))
+            Action::Manage(Command::SetNetwork {expected,next}) if expected.tun_auto_route != next.tun_auto_route
         ));
     }
 }
