@@ -57,10 +57,10 @@ impl Page {
 
 pub(super) enum Action {
     Continue,
+    Terminal(super::TerminalTask),
     Send(Command),
     Runtime(clash_api::Command),
-    Confirm(&'static str, clash_api::Command),
-    ConfirmOwned(String, clash_api::Command),
+    Confirm(String, clash_api::Command),
     CopyLogs(String, bool),
     CopyProxy(String),
     Manage(management::Command),
@@ -106,6 +106,7 @@ pub(super) struct Toast {
 }
 
 pub(super) struct App {
+    pub(super) terminal: Option<super::TerminalTask>,
     pub(super) config_path: PathBuf,
     pub(super) state: KernelState,
     pub(super) memory: Option<u64>,
@@ -130,6 +131,7 @@ pub(super) struct App {
 impl App {
     pub(super) fn new(config_path: PathBuf) -> Self {
         Self {
+            terminal: None,
             config_path,
             state: KernelState::Stopped,
             memory: None,
@@ -160,7 +162,8 @@ impl App {
                     _,
                     Action::Runtime(
                         clash_api::Command::DisconnectMany(_)
-                            | clash_api::Command::Disconnect(None)
+                            | clash_api::Command::Disconnect(_)
+                            | clash_api::Command::Delay { .. }
                     )
                 ))
             )
@@ -294,9 +297,13 @@ impl App {
         matches!(
             self.confirm.as_ref().map(|(_, action)| action),
             Some(
-                Action::Send(Command::Stop | Command::Restart)
+                Action::Terminal(_)
+                    | Action::Manage(management::Command::ToggleTun(_))
+                    | Action::Send(Command::Stop | Command::Restart)
                     | Action::Runtime(
-                        clash_api::Command::Disconnect(_) | clash_api::Command::DisconnectMany(_)
+                        clash_api::Command::Disconnect(_)
+                            | clash_api::Command::DisconnectMany(_)
+                            | clash_api::Command::Delay { .. }
                     )
                     | Action::Manage(
                         management::Command::RemoveSubscription(_)
@@ -371,7 +378,7 @@ impl App {
         if interrupt && !unmodified && press {
             return self.request_quit();
         }
-        if !unmodified {
+        if !unmodified && self.help {
             return Action::Continue;
         }
         if self.help {
@@ -396,12 +403,15 @@ impl App {
             // A new interaction takes precedence over an eventual import result.
             self.pending_import_focus = None;
         }
-        if let Some(id) = actions::for_key(self, key.code) {
+        if let Some(id) = actions::for_key(self, key) {
             return if press {
                 id.dispatch(self)
             } else {
                 Action::Continue
             };
+        }
+        if !unmodified {
+            return Action::Continue;
         }
         match key.code {
             KeyCode::Char(ch @ '1'..='7') => self.page = Page::ALL[(ch as u8 - b'1') as usize],
@@ -411,12 +421,12 @@ impl App {
             KeyCode::Char('[') => self.page = self.page.adjacent(false),
             KeyCode::Char(']') => self.page = self.page.adjacent(true),
             KeyCode::Char(':') if press => self.menu = Some(super::menu::Menu::actions()),
-            KeyCode::Tab | KeyCode::BackTab if self.page == Page::Profiles => {
-                self.management.focus_profiles = !self.management.focus_profiles;
+            KeyCode::Tab => {
+                self.page = self
+                    .page
+                    .adjacent(!key.modifiers.contains(KeyModifiers::SHIFT))
             }
-            KeyCode::Tab | KeyCode::BackTab if self.page == Page::Proxies => {
-                self.runtime.proxies.focus_nodes = !self.runtime.proxies.focus_nodes;
-            }
+            KeyCode::BackTab => self.page = self.page.adjacent(false),
             KeyCode::Char('?') if press => {
                 self.help_scroll = 0;
                 self.help = true;
@@ -469,8 +479,13 @@ impl App {
     }
 
     pub(super) fn manage_key(&mut self, code: KeyCode) -> Action {
-        self.management
+        match self
+            .management
             .key(self.page, code, &mut self.confirm, self.runtime.rules.len())
+        {
+            Action::Manage(management::Command::ToggleTun(_)) => self.request_tun(),
+            other => other,
+        }
     }
 
     pub(super) fn copy_logs(&mut self) -> Action {
@@ -979,6 +994,8 @@ mod tests {
                 assert!(matches!(app.key(old), Action::Continue));
                 let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
                 assert!(matches!(app.key(enter), Action::Continue));
+                assert!(app.menu.is_none());
+                app.request_quit();
                 let stop = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
                 assert!(matches!(
                     app.key(KeyEvent {

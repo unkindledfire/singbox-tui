@@ -52,6 +52,7 @@ done
 
 if [[ -d "$docs/packaging/systemd" ]]; then
     install -D -m 0755 "$docs/packaging/systemd/install-service.sh" "$docdir/systemd/install-service.sh"
+    install -D -m 0644 "$docs/packaging/systemd/enable-tun" "$docdir/systemd/enable-tun"
     install -D -m 0644 "$docs/packaging/systemd/boxtui-core.service" "$docdir/systemd/boxtui-core.service"
 fi
 

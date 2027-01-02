@@ -43,6 +43,13 @@ pub(super) struct Management {
     pub(super) focus_profiles: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Focus {
+    Text,
+    Save,
+    Reveal,
+}
+
 pub(super) enum Modal {
     AddSubscription(SubscriptionInput),
     Form {
@@ -50,7 +57,7 @@ pub(super) enum Modal {
         input: FormInput,
         kind: FormKind,
         masked: bool,
-        save_focused: bool,
+        focus: Focus,
     },
     Preview {
         text: String,
@@ -334,7 +341,7 @@ impl Management {
                     title,
                     input: FormInput { text, cursor: 0 },
                     kind: FormKind::Subscription(index),
-                    save_focused: false,
+                    focus: Focus::Text,
                     masked: true,
                 });
             }
@@ -387,13 +394,29 @@ impl Management {
             Modal::Form {
                 input,
                 masked,
-                save_focused,
+                focus,
+                kind,
                 ..
             } => match key.code {
-                KeyCode::Tab | KeyCode::BackTab if press => *save_focused = !*save_focused,
+                KeyCode::Tab | KeyCode::BackTab if press => {
+                    let reveal = !self.snapshot.privacy_mask
+                        && matches!(kind, FormKind::Local | FormKind::Subscription(_));
+                    *focus = match (*focus, key.code == KeyCode::BackTab) {
+                        (Focus::Text, true) | (Focus::Save, false) if reveal => Focus::Reveal,
+                        (Focus::Text, _) | (Focus::Reveal, true) => Focus::Save,
+                        _ => Focus::Text,
+                    };
+                }
+                KeyCode::Enter
+                    if press && *focus == Focus::Reveal && !self.snapshot.privacy_mask =>
+                {
+                    *masked = !*masked
+                }
                 code if press
                     && (code == KeyCode::Char('s') && alt && !control
-                        || code == KeyCode::Enter && !alt && (control || *save_focused)) =>
+                        || code == KeyCode::Enter
+                            && !alt
+                            && (control || *focus == Focus::Save)) =>
                 {
                     if let Some(Modal::Form { input, kind, .. }) = self.modal.take() {
                         let text = input.text;
@@ -410,12 +433,9 @@ impl Management {
                 }
                 // If the terminal delivers the legacy key, focus the visible
                 // Save button so its replacement is clear without submitting.
-                KeyCode::Char('s') if control && press => *save_focused = true,
-                KeyCode::Char('o') if control && press && !self.snapshot.privacy_mask => {
-                    *masked = !*masked
-                }
+                KeyCode::Char('s') if control && press => *focus = Focus::Save,
                 KeyCode::Char('u') if control && press => *input = FormInput::default(),
-                _ if !*save_focused && !alt && !control => input.key(key),
+                _ if *focus == Focus::Text && !alt && !control => input.key(key),
                 _ => (),
             },
             Modal::Diagnostic { text, .. }
@@ -482,7 +502,7 @@ impl Management {
             title: "New profile".into(),
             input: FormInput::default(),
             kind: FormKind::Profile,
-            save_focused: false,
+            focus: Focus::Text,
             masked: false,
         });
         Action::Continue
@@ -494,7 +514,7 @@ impl Management {
             title: "Import raw nodes · URI or JSON".into(),
             input: FormInput::default(),
             kind: FormKind::Local,
-            save_focused: false,
+            focus: Focus::Text,
             masked: true,
         });
         Action::Continue
@@ -897,7 +917,11 @@ impl Modal {
             }
             Self::AddSubscription(_) => &[("Enter", "Next"), ("Esc", "Cancel")],
             Self::Form {
-                save_focused: true, ..
+                focus: Focus::Reveal,
+                ..
+            } => &[("Enter", "Reveal/hide"), ("Tab", "Edit"), ("Esc", "Cancel")],
+            Self::Form {
+                focus: Focus::Save, ..
             } => &[("Enter", "Save"), ("Tab", "Edit"), ("Esc", "Cancel")],
             Self::Form {
                 kind: FormKind::Subscription(_) | FormKind::Local,
@@ -906,7 +930,7 @@ impl Modal {
                 ("Alt+S", "Save"),
                 ("Tab", "Focus Save"),
                 ("Esc", "Cancel"),
-                ("Ctrl+O", "Reveal/hide"),
+                ("Tab×2", "Reveal/hide"),
             ],
             Self::Form { .. } => &[("Alt+S", "Save"), ("Tab", "Focus Save"), ("Esc", "Cancel")],
             Self::Preview { .. } => &[("↑↓", "Scroll"), ("←→", "Pan"), ("Esc", "Back")],
@@ -940,20 +964,23 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
             input,
             masked,
             kind,
-            save_focused,
+            focus,
         } => {
             let inner = panel(frame, popup, visible(title, privacy_mask));
             let [body, button] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-            let button_label = if *save_focused {
-                "[ Save ]  Enter · Tab to edit"
-            } else {
-                "[ Save ]  Tab then Enter · Alt+S"
-            };
-            frame.render_widget(
-                Line::styled(button_label, focus_row(*save_focused, true)),
-                button,
-            );
+            let mut buttons = vec![Span::styled(
+                "[ Save ]",
+                focus_row(*focus == Focus::Save, true),
+            )];
+            if !privacy_mask && matches!(kind, FormKind::Subscription(_) | FormKind::Local) {
+                buttons.push(Span::styled(
+                    if *masked { " [ Reveal ]" } else { " [ Hide ]" },
+                    focus_row(*focus == Focus::Reveal, true),
+                ));
+            }
+            buttons.push(Span::raw("  Tab focus · Enter choose"));
+            frame.render_widget(Line::from(buttons), button);
             let row = input.text[..input.line_start()]
                 .bytes()
                 .filter(|byte| *byte == b'\n')
@@ -966,7 +993,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                 .skip(start)
                 .take(usize::from(body.height))
                 .map(|(index, line)| {
-                    let style = focus_row(index == row && !*save_focused, true);
+                    let style = focus_row(index == row && *focus == Focus::Text, true);
                     let private_network = privacy_mask && matches!(kind, FormKind::Network);
                     let contents = if private_network && !plain_network_setting(line) {
                         let key = line.split_once('=').map(|(key, _)| key.trim());
@@ -978,7 +1005,7 @@ pub(super) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, priva
                     } else if *masked || (privacy_mask && !private_network) {
                         let line = masked_line(line);
                         visible(&line, privacy_mask)
-                    } else if index == row && !*save_focused {
+                    } else if index == row && *focus == Focus::Text {
                         let column = input.cursor - input.line_start();
                         format!(
                             "{}▏{}",
@@ -1144,12 +1171,16 @@ pub(super) fn draw_network(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let inner = panel(frame, area, " Network ");
     let label_width = (inner.width / 2).min(15);
-    let proxy_label = if cfg!(windows) {
-        "System proxy"
+    let (proxy_label, proxy) = if cfg!(windows) {
+        ("System proxy", Line::from(toggle(data.system_proxy)))
     } else {
-        "Shell proxy"
+        let status = if app.privacy_mask {
+            privacy::HIDDEN
+        } else {
+            app.flow.shell_env.unwrap_or("Unverified")
+        };
+        ("Shell Env", Line::raw(status))
     };
-    let proxy = Line::from(toggle(data.system_proxy));
     let rows = [
         ("Mode", Line::raw(mode)),
         ("Outbound", Line::styled(outbound, outbound_color)),
@@ -1432,7 +1463,7 @@ mod tests {
         view.key(Page::Settings, KeyCode::Down, &mut None, 0);
         assert!(matches!(
             view.key(Page::Settings, KeyCode::Char(' '), &mut None, 0),
-            Action::Manage(Command::ToggleTun)
+            Action::Manage(Command::ToggleTun(_))
         ));
         view.key(Page::Settings, KeyCode::Down, &mut None, 0);
         assert_eq!(view.settings_hint(), Some(("Enter", "Edit")));

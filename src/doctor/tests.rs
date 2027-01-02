@@ -10,14 +10,14 @@ use crate::config::{Cli, CliCommand};
 use clap::Parser;
 
 #[test]
-fn external_runtime_reports_read_only_and_service_commands() {
+fn external_runtime_reports_authorization_and_service_commands() {
     let mut report = Report::default();
     report_ownership(
         &mut report,
         RuntimeOwnership::ExternalService { main_pid: Some(42) },
     );
     let text = report.to_string();
-    assert!(text.contains("External Service · boxtui-core.service · PID 42 · read-only"));
+    assert!(text.contains("External Service · boxtui-core.service · PID 42 · F4 service controls"));
     assert!(text.contains("systemctl status boxtui-core.service"));
     assert!(text.contains("journalctl -u boxtui-core.service"));
     assert!(!text.contains("start the core with s"));

@@ -228,6 +228,9 @@ def verify(app, kernel, root):
                 session.see(b"Running")
                 eventually(lambda: owns_listener(pid, mixed_port, "loopback"), "Missing loopback listener", session)
                 assert api_status(api_port, secret) == 200
+                status = subprocess.check_output([*commands, "status"], text=True, timeout=8)
+                assert f"Managed · PID {pid}" in status and "TUN off" in status
+                assert "B/s" in status and secret not in status and password not in status
                 # Ratatui writes only cells changed by each filter keystroke.
                 # Verify the operation itself instead of a contiguous frame label.
                 session.key(b":privacy\r")
@@ -238,7 +241,7 @@ def verify(app, kernel, root):
                 )
                 session.see(b"Privacy")
                 session.key(b"q")
-                session.see(b"keep sing-box running")
+                session.see(b"Detach to Background")
                 session.exit(b"\r")
 
             assert api_status(api_port, secret) == 200, "API did not survive detaching"
@@ -342,7 +345,7 @@ def verify_quick_import(app, kernel, root):
             session.key(b"i")
             session.see(b"Import & start")
             session.key(b"\x1b[200~" + url.encode() + b"\x1b[201~\r")
-            session.see(b"Copy shell command")
+            session.see(b"Copy Env")
             session.key(b"c")
             session.see(b"export all_proxy=")
             assert token.encode() not in session.output

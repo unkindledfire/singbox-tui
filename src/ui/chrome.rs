@@ -26,7 +26,12 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let running = matches!(app.state, KernelState::Running { .. });
     let (mut state, color) = kernel_status(&app.state);
     if app.read_only() {
-        state = app.flow.owner.label().to_owned();
+        state = match app.flow.owner {
+            crate::core::ownership::RuntimeOwnership::ExternalService {
+                main_pid: Some(pid),
+            } => format!("boxtui-core.service PID {pid} · F4"),
+            owner => owner.label().to_owned(),
+        };
     } else if running && area.width < 112 {
         state = "Running".into();
     }
@@ -199,7 +204,7 @@ fn actions(app: &App) -> Vec<Hint> {
     } else {
         ("/", "Search")
     };
-    let switch = ("Tab", "Switch pane");
+    let switch = ("h/l", "Switch pane");
     let mut keys = Vec::with_capacity(5);
     let add = |keys: &mut Vec<Hint>, id: Id, label: Option<&'static str>| {
         if id.unavailable(app).is_none() {
@@ -236,7 +241,8 @@ fn actions(app: &App) -> Vec<Hint> {
                     "LAN OFF"
                 }),
             );
-            add(&mut keys, CopyProxy, Some("Copy proxy"));
+            add(&mut keys, CopyProxy, Some("Copy Env"));
+            add(&mut keys, SpawnProxyShell, Some("Shell"));
             add(&mut keys, Mode, None);
         }
         Page::Profiles if manager.focus_profiles => {

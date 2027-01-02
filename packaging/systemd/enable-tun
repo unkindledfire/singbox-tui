@@ -1,0 +1,108 @@
+#!/usr/bin/python3 -I
+"""Start only the preinstalled, dedicated TUN unit. Never accept a caller's config."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import stat
+import subprocess
+import sys
+import time
+
+UNIT = "boxtui-core.service"
+TIMER = "boxtui-tun-rollback"
+CONFIG = Path("/etc/boxtui-core/config.json")
+CTL = "/usr/bin/systemctl"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
+
+
+def trusted(path):
+    for item in (path, *path.parents):
+        info = item.lstat()
+        if info.st_uid or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise RuntimeError(f"Unsafe ownership or permissions on {item}")
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise RuntimeError("Expected a regular file")
+
+
+def command(*args, timeout=12):
+    return subprocess.run(args, env=ENV, cwd="/", stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, check=True, text=True, timeout=timeout).stdout.strip()
+
+
+def unit_property(name):
+    return command(CTL, "--system", "show", "--property=" + name, "--value", UNIT)
+
+
+def confirmed(seconds):
+    print(f"Verify connectivity. Type yes within {seconds}s to keep the TUN service:", flush=True)
+    return bool(select.select([sys.stdin], [], [], seconds)[0]) and sys.stdin.readline(8).strip() == "yes"
+
+
+def has_tun(pid):
+    if not pid.isdecimal() or int(pid) < 1:
+        return False
+    for fd in Path("/proc", pid, "fd").iterdir():
+        try:
+            if os.readlink(fd) == "/dev/net/tun":
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def enable():
+    unit = Path("/etc/systemd/system", UNIT)
+    for path in (unit, CONFIG, Path("/usr/local/libexec/boxtui-core/sing-box")):
+        trusted(path)
+    if (unit_property("FragmentPath") != str(unit) or unit_property("User") != "boxtui-core"
+            or unit_property("ActiveState") != "inactive"):
+        raise RuntimeError("Expected the installed, inactive boxtui-core unit")
+    if not stat.S_ISCHR(os.stat("/dev/net/tun").st_mode):
+        raise RuntimeError("Missing TUN device")
+    with CONFIG.open() as source:
+        config = json.load(source)
+    tunnels = [item for item in config.get("inbounds", []) if item.get("type") == "tun"]
+    if len(tunnels) != 1:
+        raise RuntimeError("Expected one administrator-configured TUN inbound")
+    print(f"{UNIT} · {CONFIG} · auto_route={bool(tunnels[0].get('auto_route'))} "
+          f"auto_redirect={bool(tunnels[0].get('auto_redirect'))}", flush=True)
+    print("This may change default routes. Type start to continue:", flush=True)
+    if sys.stdin.readline(16).strip() != "start":
+        raise RuntimeError("Cancelled")
+    if unit_property("ActiveState") != "inactive":
+        raise RuntimeError("Service state changed")
+    # A timer outside this process remains armed if the session disappears.
+    command("/usr/bin/systemd-run", "--unit=" + TIMER, "--collect", "--on-active=60s",
+            "--timer-property=AccuracySec=1s", CTL, "--system", "stop", UNIT)
+    keep = False
+    try:
+        deadline = time.monotonic() + 20
+        command(CTL, "--system", "start", UNIT)
+        while not has_tun(unit_property("MainPID")):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("No TUN device opened")
+            time.sleep(0.3)
+        if time.monotonic() > deadline or not confirmed(30):
+            raise RuntimeError("Not confirmed")
+        if unit_property("ActiveState") != "active" or not has_tun(unit_property("MainPID")):
+            raise RuntimeError("Service lost readiness")
+        command(CTL, "--system", "stop", TIMER + ".timer")
+        keep = True
+    finally:
+        if not keep:
+            command(CTL, "--system", "stop", UNIT, timeout=20)
+            command(CTL, "--system", "stop", TIMER + ".timer")
+            print("TUN service stopped.", flush=True)
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0 or len(sys.argv) != 1 or not sys.stdin.isatty():
+        sys.exit("Run the installed helper interactively via system authorization")
+    try:
+        with open("/run/boxtui-tun.lock", "a", encoding="ascii") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            enable()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        sys.exit(f"TUN setup failed: {error}. Check systemctl status {UNIT}.")

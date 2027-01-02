@@ -37,6 +37,25 @@ pub struct Cli {
 
 #[derive(Clone, Copy, Debug, Subcommand)]
 pub enum CliCommand {
+    /// 在当前终端打开代理子 Shell
+    Shell,
+    /// 只读查看运行归属、监听和实时速率
+    Status,
+    /// 启动托管内核（--service 指定 systemd）
+    Start {
+        #[arg(long)]
+        service: bool,
+    },
+    /// 停止当前内核
+    Stop {
+        #[arg(long)]
+        service: bool,
+    },
+    /// 校验并重启托管内核，或重启 systemd 服务
+    Restart {
+        #[arg(long)]
+        service: bool,
+    },
     /// 只读检查内核、TUN、监听端口及系统环境
     Doctor,
     /// 升级 boxtui 管理工具

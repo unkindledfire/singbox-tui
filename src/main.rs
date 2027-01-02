@@ -8,6 +8,8 @@ mod lifecycle;
 mod management;
 mod platform;
 mod privacy;
+mod proxy_shell;
+mod service;
 mod sub;
 mod ui;
 
@@ -25,7 +27,39 @@ use core::ExitMode;
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let cli = config::Cli::parse();
+    use config::CliCommand::*;
+    use service::Operation;
     let result = match cli.command {
+        Some(Shell) => match config::inspect(cli) {
+            Ok(settings) => match proxy_shell::run(&settings.runtime_dir, None).await {
+                Ok(code) => return ExitCode::from(code),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        },
+        #[cfg(target_os = "linux")]
+        Some(command @ (Status | Start { .. } | Stop { .. } | Restart { .. })) => {
+            match config::inspect(cli) {
+                Ok(settings) => match command {
+                    Status => core::control::status(&settings).await,
+                    Start { service } => {
+                        core::control::execute(settings, Operation::Start, service).await
+                    }
+                    Stop { service } => {
+                        core::control::execute(settings, Operation::Stop, service).await
+                    }
+                    Restart { service } => {
+                        core::control::execute(settings, Operation::Restart, service).await
+                    }
+                    _ => unreachable!(),
+                },
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(Status | Start { .. } | Stop { .. } | Restart { .. }) => {
+            Err(anyhow::anyhow!("Requires Linux or WSL2"))
+        }
         Some(config::CliCommand::Doctor) => match config::inspect(cli) {
             Ok(settings) => doctor::diagnose(settings)
                 .await
@@ -109,6 +143,7 @@ async fn run(settings: config::Settings) -> Result<()> {
             manager_settings.config_path = path;
         }
     }
+    let runtime_dir = manager_settings.runtime_dir.clone();
     let config_path = manager_settings.config_path.clone();
     let mut services = ui::Services::new(
         runtime_commands.clone(),
@@ -139,7 +174,7 @@ async fn run(settings: config::Settings) -> Result<()> {
     let mut manager_joined = false;
     let mut controller_joined = false;
     let mut exit_mode = ExitMode::Detach;
-    loop {
+    'session: loop {
         let mut output = match ui::Output::start() {
             Ok(output) => output,
             Err(error) => {
@@ -168,6 +203,35 @@ async fn run(settings: config::Settings) -> Result<()> {
             },
         };
         match outcome {
+            Some(Ok(Ok(ui::Outcome::Terminal(task)))) => {
+                if let Err(error) = output.finish().await {
+                    ui_result = Some(Ok(Err(error)));
+                    break;
+                }
+                let foreground = task.run(&runtime_dir);
+                tokio::pin!(foreground);
+                loop {
+                    tokio::select! {
+                        result = &mut foreground => {
+                            services.resumed(result);
+                            break;
+                        }
+                        _ = services.background(&mut event_rx) => {},
+                        mode = signals.wait_external() => {
+                            exit_mode = mode;
+                            break 'session;
+                        }
+                        result = &mut worker => {
+                            worker_result = Some(result);
+                            break 'session;
+                        }
+                        _ = panic_rx.recv() => {
+                            ui_result = Some(Ok(Err(anyhow::anyhow!("a boxtui task panicked"))));
+                            break 'session;
+                        }
+                    }
+                }
+            }
             Some(Ok(Ok(ui::Outcome::Edit(path)))) => {
                 if let Err(error) = output.finish().await {
                     ui_result = Some(Ok(Err(error)));
@@ -307,12 +371,29 @@ impl Signals {
         })
     }
 
+    async fn wait_external(&mut self) -> ExitMode {
+        loop {
+            tokio::select! {
+                _ = self.interrupt.recv() => continue,
+                _ = self.terminate.recv() => return ExitMode::Stop,
+                _ = self.hangup.recv() => return ExitMode::Detach,
+            }
+        }
+    }
+
     async fn wait(&mut self) -> ExitMode {
         tokio::select! {
             _ = self.interrupt.recv() => ExitMode::Stop,
             _ = self.terminate.recv() => ExitMode::Stop,
             _ = self.hangup.recv() => ExitMode::Detach,
         }
+    }
+}
+
+#[cfg(windows)]
+impl Signals {
+    async fn wait_external(&mut self) -> ExitMode {
+        self.wait().await
     }
 }
 

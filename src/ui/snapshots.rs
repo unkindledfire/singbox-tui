@@ -311,7 +311,7 @@ fn filtered_disconnect_shows_count_and_invalidates_confirmation_when_controller_
         capture(
             &mut app,
             "filtered-menu",
-            "Close filtered connections",
+            "Disconnect matching / all",
             width,
             height,
         );
@@ -319,7 +319,7 @@ fn filtered_disconnect_shows_count_and_invalidates_confirmation_when_controller_
         capture(
             &mut app,
             "filtered-confirmation",
-            "Disconnect 1 matching connection?",
+            "Disconnect matching 1 connection?",
             width,
             height,
         );
@@ -485,7 +485,7 @@ fn review_frames() {
         app.page = Page::Profiles;
         press(&mut app, KeyCode::Right);
         render(&mut app, "profiles-profile-focus", "日常 Daily");
-        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Char(':'));
         app.paste("add subscription manually");
         render(&mut app, "add-menu", "Add subscription manually");
@@ -536,8 +536,8 @@ fn review_frames() {
         assert_eq!(header.contains("Chain"), width == 120, "{header}");
         let first_connection = image.lines().nth(4).unwrap();
         assert!(first_connection.contains("1.0 MiB") && first_connection.contains("12.0 MiB"));
-        press(&mut app, KeyCode::Char('X'));
-        render(&mut app, "confirm", "Disconnect all active connections?");
+        press(&mut app, KeyCode::Char('D'));
+        render(&mut app, "confirm", "Disconnect ALL");
         press(&mut app, KeyCode::Esc);
 
         let long_timeout = format!("纽约 New York · {LONG_LABEL}");
@@ -867,7 +867,7 @@ fn quit_is_explicit_when_running_and_never_leaks_to_the_page() {
         press(&mut app, KeyCode::Char('q'));
         let screen = capture(&mut app, "quit", "[x] Stop kernel & quit", 80, 24);
         if cfg!(target_os = "linux") {
-            assert!(screen.contains("[Enter/b] Detach (keep sing-box running)"));
+            assert!(screen.contains("[Enter/b] Detach to Background (Keep Running)"));
         }
         press(&mut app, KeyCode::Char('3'));
         assert!(app.page == Page::Dashboard);
@@ -943,16 +943,84 @@ fn global_actions_are_searchable_from_every_page_and_keep_update_confirmation() 
 }
 
 #[test]
+fn modifiers_are_scoped_and_group_testing_defaults_to_cancel() {
+    let mut app = seeded_app();
+    for page in Page::ALL {
+        app.page = page;
+        press(&mut app, KeyCode::Char('T'));
+        assert!(
+            matches!(app.menu, Some(super::menu::Menu::Tun(_)))
+                || matches!(
+                    app.confirm,
+                    Some((_, Action::Manage(management::Command::ToggleTun(_))))
+                )
+        );
+        press(&mut app, KeyCode::Esc);
+        let shell = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            app.key(shell),
+            Action::Terminal(super::TerminalTask::Shell(_))
+        ));
+        assert!(matches!(
+            app.key(KeyEvent {
+                kind: crossterm::event::KeyEventKind::Repeat,
+                ..shell
+            }),
+            Action::Continue
+        ));
+        press(&mut app, KeyCode::Tab);
+        assert!(app.page != page);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.page == page);
+    }
+    app.page = Page::Proxies;
+    let group = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT);
+    let Action::Confirm(message, clash_api::Command::Delay { nodes }) = app.key(group) else {
+        panic!("missing confirmation")
+    };
+    assert!(message.contains(&nodes.len().to_string()));
+    app.confirm = Some((
+        message.into(),
+        Action::Runtime(clash_api::Command::Delay { nodes }),
+    ));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.confirm.is_none());
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('T'));
+    assert!(matches!(app.key(group), Action::Continue));
+    assert!(app.searching() && app.menu.is_none() && app.confirm.is_none());
+}
+
+#[test]
+fn service_actions_require_explicit_confirmation_and_known_ownership() {
+    use crate::core::ownership::RuntimeOwnership;
+    let mut app = App::new("config.json".into());
+    app.flow.owner = RuntimeOwnership::ExternalService { main_pid: Some(81) };
+    app.flow.service_installed = true;
+    press(&mut app, KeyCode::F(4));
+    capture(&mut app, "service", "PID 81", 80, 24);
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.explicit_confirm());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.confirm.is_none() && app.terminal.is_none());
+    app.flow.owner = RuntimeOwnership::Unknown;
+    press(&mut app, KeyCode::F(4));
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.confirm.is_none() && app.terminal.is_none());
+    assert!(matches!(app.request_quit(), Action::Quit(ExitMode::Detach)));
+}
+
+#[test]
 fn panes_share_navigation_and_add_follows_focus() {
     let mut app = seeded_app();
     for page in [Page::Proxies, Page::Profiles] {
         app.page = page;
         for (key, right) in [
             (KeyCode::Left, false),
-            (KeyCode::Tab, true),
-            (KeyCode::Tab, false),
+            (KeyCode::Right, true),
+            (KeyCode::Left, false),
             (KeyCode::Char('l'), true),
-            (KeyCode::BackTab, false),
+            (KeyCode::Char('h'), false),
         ] {
             press(&mut app, key);
             assert!(app.page == page);
@@ -969,7 +1037,7 @@ fn panes_share_navigation_and_add_follows_focus() {
     press(&mut app, KeyCode::Char('i'));
     capture(&mut app, "raw-nodes", "Import raw nodes", 80, 24);
     press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Char('a'));
     capture(&mut app, "new-profile", "New profile", 80, 24);
 }

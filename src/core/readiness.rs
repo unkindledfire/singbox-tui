@@ -243,6 +243,24 @@ fn group_owned_ports(listeners: &[(SocketAddr, u64)], owned: &BTreeSet<u64>) -> 
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn owns_listener(pid: u32, address: SocketAddr) -> bool {
+    let Ok((owned, listeners)) = process_listeners(pid) else {
+        return false;
+    };
+    let mut found = false;
+    for (addr, inode) in listeners {
+        if addr.port() == address.port() {
+            if !owned.contains(&inode) {
+                return false;
+            }
+            found |= addr == address
+                || (addr.ip().is_unspecified() && addr.is_ipv4() == address.is_ipv4());
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
 fn process_listeners(pid: u32) -> Result<(BTreeSet<u64>, ProcTcpListeners)> {
     let path = std::path::PathBuf::from(format!("/proc/{pid}"));
     let sockets = proc_socket_inodes(pid).context("inspecting sing-box file descriptors")?;

@@ -10,6 +10,7 @@ mod onboarding;
 mod output;
 mod rules;
 mod runtime;
+mod service_panel;
 mod view;
 
 #[cfg(test)]
@@ -63,7 +64,66 @@ impl Services {
     }
 }
 
+pub enum TerminalTask {
+    Shell(std::net::SocketAddr),
+    Service(crate::service::Operation, RuntimeOwnership),
+    Authorize(bool),
+}
+
+impl TerminalTask {
+    pub async fn run(self, runtime: &std::path::Path) -> Result<()> {
+        match self {
+            Self::Shell(host) => {
+                let status = crate::proxy_shell::run(runtime, Some(host)).await?;
+                anyhow::ensure!(status == 0, "Shell exited with status {status}");
+            }
+            Self::Service(operation, owner) => {
+                anyhow::ensure!(
+                    ownership::detect(runtime).await == owner,
+                    "Ownership changed · check F2"
+                );
+                crate::service::control(operation, owner).await?;
+            }
+            Self::Authorize(graphical) => {
+                anyhow::ensure!(
+                    ownership::detect(runtime).await == RuntimeOwnership::Stopped,
+                    "Stop the active kernel before enabling the TUN service"
+                );
+                crate::service::authorize(graphical).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Services {
+    pub fn resumed(&mut self, result: Result<()>) {
+        if let Some(app) = &mut self.app {
+            match result {
+                Ok(()) => app.notify(NoticeLevel::Info, "Returned to boxtui".into()),
+                Err(e) => app.notify(NoticeLevel::Warning, format!("{e:#}")),
+            }
+        }
+    }
+
+    // Keep the supervisor and controller queues draining while the shell owns the TTY.
+    pub async fn background(&mut self, events: &mut mpsc::Receiver<Event>) {
+        let app = self.app.as_mut().expect("suspended interface");
+        tokio::select! {
+            Some(event) = events.recv() => app.event(event),
+            Some(event) = self.runtime_events.recv() => app.runtime_event(event),
+            Some(event) = self.management_events.recv() => match event {
+                management::Event::QuickImport(state) => app.quick_event(state),
+                management::Event::Failure(error) => app.report_failure(error),
+                other => app.management_event(other),
+            },
+            else => std::future::pending::<()>().await,
+        }
+    }
+}
+
 pub enum Outcome {
+    Terminal(TerminalTask),
     Exit(ExitMode),
     Edit(PathBuf),
 }
@@ -80,7 +140,7 @@ pub async fn run(
     let mut terminal = render_terminal(&bytes, area)?;
     let frames = output.frames.clone();
     let (input_tx, mut input) = mpsc::channel(64);
-    let _input = InputTask(tokio::spawn(terminal_events(input_tx)));
+    let mut input_task = InputTask(tokio::spawn(terminal_events(input_tx)));
     let mut app = services.app.take().unwrap_or_else(|| {
         let mut app = App::new(config_path);
         app.set_privacy(services.privacy_mask);
@@ -93,15 +153,22 @@ pub async fn run(
     let mut runtime_open = true;
     let mut management_open = true;
     let mut clipboard: Option<String> = None;
-    let mut service = ownership::external_service().await;
+    let mut service = ownership::service_snapshot().await;
     let mut refresh = Box::pin(refresh_service());
 
     loop {
+        if let Some(task) = app.terminal.take() {
+            input_task.0.abort();
+            let _ = (&mut input_task.0).await;
+            services.app = Some(app);
+            return Ok(Outcome::Terminal(task));
+        }
         let pid = match app.state {
             crate::core::KernelState::Running { pid, .. } => Some(pid),
             _ => None,
         };
-        app.flow.owner = RuntimeOwnership::classify(service, Ok(pid));
+        app.flow.owner = RuntimeOwnership::classify(service.state, Ok(pid));
+        app.flow.service_installed = service.installed;
         app.open_deferred();
         templates.sync(&mut app);
         tokio::select! {
@@ -150,6 +217,7 @@ pub async fn run(
                     redraw = true;
                 }
                 Some(DriverEvent::Tick) => {
+                    if let Some(menu::Menu::Service(Some(log))) = &mut app.menu { redraw |= log.poll(); }
                     redraw |= app.expire_notice() || matches!(app.state, crate::core::KernelState::Running { .. })
                         && app.page == app::Page::Dashboard;
                 }
@@ -205,9 +273,9 @@ pub async fn run(
     }
 }
 
-async fn refresh_service() -> ownership::ExternalService {
+async fn refresh_service() -> ownership::ServiceSnapshot {
     tokio::time::sleep(Duration::from_secs(5)).await;
-    ownership::external_service().await
+    ownership::service_snapshot().await
 }
 
 fn apply(
@@ -224,6 +292,7 @@ fn apply(
         match &action {
             Action::Quit(_) => return Some(ExitMode::Detach),
             Action::Continue
+            | Action::Terminal(TerminalTask::Service(..))
             | Action::CopyLogs(..)
             | Action::Manage(
                 Manage::Diagnose
@@ -243,6 +312,7 @@ fn apply(
         }
     }
     match action {
+        Action::Terminal(task) => app.terminal = Some(task),
         Action::CheckKernel | Action::UpdateKernel => {
             let next = app.kernel_update(matches!(action, Action::UpdateKernel));
             return apply(next, app, commands, services, clipboard);
@@ -252,7 +322,26 @@ fn apply(
         Action::Send(command) => {
             send(commands, command, "Kernel controller", app);
         }
-        Action::Runtime(command) => {
+        Action::Runtime(mut command) => {
+            if let clash_api::Command::Disconnect(Some(id)) = &command
+                && !app.runtime.connections.is_active(id)
+            {
+                app.notify(
+                    NoticeLevel::Info,
+                    "Selected connection already closed".into(),
+                );
+                return None;
+            }
+            if let clash_api::Command::DisconnectMany(ids) = &mut command {
+                app.runtime.connections.retain_active(ids);
+                if ids.is_empty() {
+                    app.notify(
+                        NoticeLevel::Info,
+                        "Selected connections already closed".into(),
+                    );
+                    return None;
+                }
+            }
             send(
                 &services.runtime_commands,
                 command,
@@ -261,9 +350,6 @@ fn apply(
             );
         }
         Action::Confirm(message, command) => {
-            app.confirm = Some((message.into(), Action::Runtime(command)))
-        }
-        Action::ConfirmOwned(message, command) => {
             app.confirm = Some((message.into(), Action::Runtime(command)))
         }
         Action::CopyProxy(text) => *clipboard = Some(text),

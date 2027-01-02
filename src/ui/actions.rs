@@ -4,7 +4,10 @@ use crate::{
     core::{Command, KernelState, NoticeLevel},
     management::Command as Manage,
 };
-use crossterm::event::KeyCode::{self, Char, Enter, F};
+use crossterm::event::{
+    KeyCode::{self, Char, Enter, F},
+    KeyEvent, KeyModifiers,
+};
 
 use super::{
     app::{Action, App, Page},
@@ -25,10 +28,14 @@ use Scope::{DashboardOrSettings, Global, Page as On, ProfileList, SubscriptionLi
 
 struct Binding {
     id: Id,
-    key: Option<KeyCode>,
+    key: Option<(KeyCode, KeyModifiers)>,
     hint: Hint,
     aliases: &'static str,
     scope: Scope,
+}
+
+const fn key(code: KeyCode) -> Option<(KeyCode, KeyModifiers)> {
+    Some((code, KeyModifiers::NONE))
 }
 
 macro_rules! actions {
@@ -55,57 +62,59 @@ const SHELL_PROXY: &str = if cfg!(windows) {
 
 actions! {
     KernelMaintenance => None, "", "Check / update kernel", "download install sing-box", Global;
-    Doctor => Some(F(2)), "F2", "Run Doctor", "environment diagnose", Global;
-    Privacy => Some(F(8)), "F8", "Toggle Privacy Mask", "redact hide", Global;
-    Check => Some(Char('v')), "v", "Validate Config", "verify check", Global;
-    ShellProxy => Some(Char('P')), "P", SHELL_PROXY, "shell export environment unset", On(Dashboard);
-    Start => Some(Char('s')), "s", "Start", "run core kernel", Global;
-    Stop => Some(Char('x')), "x", "Stop", "terminate core kernel", Global;
-    Restart => Some(Char('r')), "r", "Restart", "reload core kernel", Global;
-    Quit => Some(Char('q')), "q", "Quit", "exit detach leave background", Global;
-    QuickImport => Some(Char('i')), "i", "Quick Import", "subscription onboarding setup", On(Dashboard);
-    CopyProxy => Some(Char('c')), "c", "Copy proxy", "shell export clipboard", On(Dashboard);
-    Tun => Some(Char('T')), "T", "Toggle TUN", "transparent inbound", On(Dashboard);
-    Lan => Some(Char('L')), "L", "Toggle LAN", "mixed listen local network", On(Dashboard);
-    Mode => Some(Char('m')), "m", "Mode", "rule global direct", On(Dashboard);
-    CheckUpdate => Some(Char('u')), "u", "Check kernel updates", "version release", DashboardOrSettings;
-    InstallUpdate => Some(Char('U')), "U", "Install kernel", "update download sing-box", DashboardOrSettings;
-    SelectNode => Some(Enter), "Enter", "Select node / open group", "choose proxy", On(Proxies);
-    TestNode => Some(Char('t')), "t", "Test node", "node latency", On(Proxies);
-    TestGroup => Some(Char('T')), "T", "Test group", "entire group latency", On(Proxies);
-    SortNodes => Some(Char('o')), "o", "Sort nodes", "order fastest", On(Proxies);
-    RefreshProxies => Some(Char('R')), "R", "Refresh proxies", "update reload", On(Proxies);
-    AddSubscription => Some(Char('a')), "a", "Add subscription", "quick import URL", SubscriptionList;
+    Doctor => key(F(2)), "F2", "Run Doctor", "environment diagnose", Global;
+    Privacy => key(F(8)), "F8", "Toggle Privacy Mask", "redact hide", Global;
+    Check => key(Char('v')), "v", "Validate Config", "verify check", Global;
+    ShellProxy => key(Char('P')), "P", SHELL_PROXY, "shell export environment unset", On(Dashboard);
+    Start => key(Char('s')), "s", "Start", "run core kernel", Global;
+    Stop => key(Char('x')), "x", "Stop", "terminate core kernel", Global;
+    Restart => key(Char('r')), "r", "Restart", "reload core kernel", Global;
+    Quit => key(Char('q')), "q", "Quit", "exit detach leave background", Global;
+    QuickImport => key(Char('i')), "i", "Quick Import", "subscription onboarding setup", On(Dashboard);
+    CopyProxy => key(Char('c')), "c", "Copy Env", "copy proxy shell export clipboard", On(Dashboard);
+    SpawnProxyShell => Some((Char('o'), KeyModifiers::CONTROL)), "Ctrl+O", "Spawn Proxy Shell", "open shell environment terminal", Global;
+    OpenService => key(F(4)), "F4", "Manage systemd service", "external systemd service journal logs", Global;
+    Tun => key(Char('T')), "T", "Toggle TUN", "transparent inbound", Global;
+    Lan => key(Char('L')), "L", "Toggle LAN", "mixed listen local network", On(Dashboard);
+    Mode => key(Char('m')), "m", "Mode", "rule global direct", On(Dashboard);
+    CheckUpdate => key(Char('u')), "u", "Check kernel updates", "version release", DashboardOrSettings;
+    InstallUpdate => key(Char('U')), "U", "Install kernel", "update download sing-box", DashboardOrSettings;
+    SelectNode => key(Enter), "Enter", "Select node / open group", "choose proxy", On(Proxies);
+    TestNode => key(Char('t')), "t", "Test node", "node latency", On(Proxies);
+    TestGroup => Some((Char('t'), KeyModifiers::ALT)), "Alt+T", "Test group", "entire group latency", On(Proxies);
+    SortNodes => key(Char('o')), "o", "Sort nodes", "order fastest", On(Proxies);
+    RefreshProxies => key(Char('R')), "R", "Refresh proxies", "update reload", On(Proxies);
+    AddSubscription => key(Char('a')), "a", "Add subscription", "quick import URL", SubscriptionList;
     ManualSubscription => None, "", "Add subscription manually", "advanced name URL", On(Profiles);
-    ImportNodes => Some(Char('i')), "i", "Import raw nodes", "URI JSON local paste", On(Profiles);
-    NewProfile => Some(Char('a')), "a", "New profile", "add native managed config", ProfileList;
-    ApplyProfile => Some(Enter), "Enter", "Apply profile", "select activate profile", ProfileList;
-    EditSubscription => Some(Char('e')), "e", "Edit subscription", "rename subscription URL", SubscriptionList;
-    EditProfile => Some(Char('e')), "e", "Edit profile", "profile JSON", ProfileList;
-    EditNative => Some(Char('o')), "o", "Edit native JSON", "raw config", ProfileList;
-    RefreshSubscription => Some(Char('R')), "R", "Refresh subscription", "update subscription", SubscriptionList;
-    ToggleSubscription => Some(Char(' ')), "Space", "Toggle subscription", "enable disable subscription", SubscriptionList;
-    DeleteSubscription => Some(Char('d')), "d", "Delete subscription", "remove subscription", SubscriptionList;
-    DeleteProfile => Some(Char('d')), "d", "Delete profile", "remove profile", ProfileList;
-    Preview => Some(Char('p')), "p", "Preview active configuration", "inspect JSON", On(Profiles);
-    Rollback => Some(Char('B')), "B", "Roll back configuration", "restore configuration", On(Profiles);
-    RefreshRules => Some(Char('R')), "R", "Refresh rules", "rules update", On(Rules);
-    EditTemplate => Some(Enter), "Enter", "Edit current template", "current local template", On(Rules);
-    EditRoute => Some(Char('a')), "a", "Edit route template", "rules routing", On(Rules);
-    EditDns => Some(Char('d')), "d", "Edit DNS template", "resolver", On(Rules);
-    EditInbound => Some(Char('n')), "n", "Edit inbound template", "mixed listeners", On(Rules);
-    PauseConnections => Some(Char(' ')), "Space", "Pause / resume connections", "snapshot freeze", On(Connections);
-    SortConnections => Some(Char('o')), "o", "Sort connections", "connections order", On(Connections);
-    Disconnect => Some(Char('d')), "d", "Disconnect selected connection", "close connection", On(Connections);
-    DisconnectFiltered => Some(Char('D')), "D", "Close filtered connections", "disconnect matching", On(Connections);
-    DisconnectAll => Some(Char('X')), "X", "Close all connections", "disconnect all", On(Connections);
-    LogLevel => Some(Char('f')), "f", "Cycle log level", "filter debug info warn error", On(Logs);
-    PauseLogs => Some(Char(' ')), "Space", "Pause / resume logs", "freeze output", On(Logs);
-    CopyLogs => Some(Char('C')), "C", "Copy matching logs", "clipboard", On(Logs);
-    ExportLogs => Some(Char('E')), "E", "Export matching logs", "save file", On(Logs);
-    Network => Some(Char('n')), "n", "Edit network settings", "ports LAN TUN", On(Settings);
-    EditSettings => Some(Char('e')), "e", "Edit settings file", "config", On(Settings);
-    Mirror => Some(Char('M')), "M", "Change download mirror", "github", On(Settings);
+    ImportNodes => key(Char('i')), "i", "Import raw nodes", "URI JSON local paste", On(Profiles);
+    NewProfile => key(Char('a')), "a", "New profile", "add native managed config", ProfileList;
+    ApplyProfile => key(Enter), "Enter", "Apply profile", "select activate profile", ProfileList;
+    EditSubscription => key(Char('e')), "e", "Edit subscription", "rename subscription URL", SubscriptionList;
+    EditProfile => key(Char('e')), "e", "Edit profile", "profile JSON", ProfileList;
+    EditNative => key(Char('o')), "o", "Edit native JSON", "raw config", ProfileList;
+    RefreshSubscription => key(Char('R')), "R", "Refresh subscription", "update subscription", SubscriptionList;
+    ToggleSubscription => key(Char(' ')), "Space", "Toggle subscription", "enable disable subscription", SubscriptionList;
+    DeleteSubscription => key(Char('d')), "d", "Delete subscription", "remove subscription", SubscriptionList;
+    DeleteProfile => key(Char('d')), "d", "Delete profile", "remove profile", ProfileList;
+    Preview => key(Char('p')), "p", "Preview active configuration", "inspect JSON", On(Profiles);
+    Rollback => key(Char('B')), "B", "Roll back configuration", "restore configuration", On(Profiles);
+    RefreshRules => key(Char('R')), "R", "Refresh rules", "rules update", On(Rules);
+    EditTemplate => key(Enter), "Enter", "Edit current template", "current local template", On(Rules);
+    EditRoute => key(Char('a')), "a", "Edit route template", "rules routing", On(Rules);
+    EditDns => None, "", "Edit DNS template", "resolver", On(Rules);
+    EditInbound => key(Char('n')), "n", "Edit inbound template", "mixed listeners", On(Rules);
+    PauseConnections => key(Char(' ')), "Space", "Pause / resume connections", "snapshot freeze", On(Connections);
+    SortConnections => key(Char('o')), "o", "Sort connections", "connections order", On(Connections);
+    Disconnect => key(Char('d')), "d", "Disconnect selected connection", "close connection", On(Connections);
+    DisconnectFiltered => key(Char('D')), "D", "Disconnect matching / all", "close filtered connections disconnect matching", On(Connections);
+    DisconnectAll => None, "", "Close all connections", "disconnect all", On(Connections);
+    LogLevel => key(Char('f')), "f", "Cycle log level", "filter debug info warn error", On(Logs);
+    PauseLogs => key(Char(' ')), "Space", "Pause / resume logs", "freeze output", On(Logs);
+    CopyLogs => key(Char('C')), "C", "Copy matching logs", "clipboard", On(Logs);
+    ExportLogs => key(Char('E')), "E", "Export matching logs", "save file", On(Logs);
+    Network => key(Char('n')), "n", "Edit network settings", "ports LAN TUN", On(Settings);
+    EditSettings => key(Char('e')), "e", "Edit settings file", "config", On(Settings);
+    Mirror => key(Char('M')), "M", "Change download mirror", "github", On(Settings);
 }
 
 impl Id {
@@ -134,6 +143,7 @@ impl Id {
                 self,
                 Doctor
                     | Privacy
+                    | OpenService
                     | Quit
                     | SortNodes
                     | SortConnections
@@ -162,7 +172,7 @@ impl Id {
             }
 
             CopyProxy if app.privacy_mask => Some("Proxy address hidden by Privacy Mask"),
-            CopyProxy
+            CopyProxy | SpawnProxyShell
                 if app.flow.mixed.is_none()
                     || app.read_only()
                     || !matches!(app.state, KernelState::Running { .. }) =>
@@ -256,7 +266,8 @@ impl Id {
             Doctor => app.management.diagnose(),
             Privacy => Action::Manage(Manage::TogglePrivacy),
             Check => Action::Send(Command::Check),
-            ShellProxy => Action::Manage(Manage::ToggleSystemProxy),
+            ShellProxy if cfg!(windows) => Action::Manage(Manage::ToggleSystemProxy),
+            ShellProxy => app.copy_proxy(),
             Start => Action::Send(Command::Start),
             Stop => {
                 let message = match app.page {
@@ -283,7 +294,11 @@ impl Id {
             Quit => app.request_quit(),
             QuickImport | AddSubscription => app.quick_import(),
             CopyProxy => app.copy_proxy(),
-            Tun => Action::Manage(Manage::ToggleTun),
+            SpawnProxyShell => Action::Terminal(super::TerminalTask::Shell(
+                app.flow.mixed.expect("checked listener").1,
+            )),
+            OpenService => app.open_service(),
+            Tun => app.request_tun(),
             Lan => {
                 app.confirm = Some((
                     "Change LAN access for the mixed listener?".into(),
@@ -305,7 +320,7 @@ impl Id {
             }
             EditTemplate | EditRoute | EditDns | EditInbound => app.management.rules.edit(self),
             PauseConnections | SortConnections | Disconnect | DisconnectFiltered
-            | DisconnectAll => app.runtime.connections.action(self),
+            | DisconnectAll => app.runtime.connections.action(self, app.privacy_mask),
             LogLevel | PauseLogs => app.logs.action(self),
             CopyLogs => app.copy_logs(),
             ExportLogs => app.export_logs(),
@@ -326,21 +341,36 @@ fn in_context(app: &App, scope: Scope) -> bool {
     }
 }
 
-pub(super) fn for_key(app: &App, code: KeyCode) -> Option<Id> {
-    match code {
-        Char('Q') => Some(Id::Quit),
-        Char('A') if app.page == Profiles => Some(Id::NewProfile),
-        KeyCode::Delete if app.page == Profiles => Some(if app.management.focus_profiles {
-            Id::DeleteProfile
-        } else {
-            Id::DeleteSubscription
-        }),
-        KeyCode::Delete if app.page == Connections => Some(Id::Disconnect),
-        _ => BINDINGS
-            .iter()
-            .find(|binding| binding.key == Some(code) && in_context(app, binding.scope))
-            .map(|binding| binding.id),
+pub(super) fn for_key(app: &App, event: KeyEvent) -> Option<Id> {
+    let mut modifiers = event.modifiers;
+    let mut code = event.code;
+    if let Char(ch) = code
+        && ch.is_uppercase()
+    {
+        modifiers.remove(KeyModifiers::SHIFT);
+        if modifiers == KeyModifiers::ALT {
+            code = Char(ch.to_ascii_lowercase());
+        }
     }
+    if modifiers.is_empty() {
+        match code {
+            Char('Q') => return Some(Id::Quit),
+            Char('A') if app.page == Profiles => return Some(Id::NewProfile),
+            KeyCode::Delete if app.page == Profiles => {
+                return Some(if app.management.focus_profiles {
+                    Id::DeleteProfile
+                } else {
+                    Id::DeleteSubscription
+                });
+            }
+            KeyCode::Delete if app.page == Connections => return Some(Id::Disconnect),
+            _ => (),
+        }
+    }
+    BINDINGS
+        .iter()
+        .find(|binding| binding.key == Some((code, modifiers)) && in_context(app, binding.scope))
+        .map(|binding| binding.id)
 }
 
 pub(super) fn for_context(app: &App) -> impl Iterator<Item = Id> + '_ {
@@ -392,7 +422,7 @@ mod tests {
                             "conflicting key {key:?} for {:?}",
                             binding.id
                         );
-                        assert_eq!(for_key(&app, key), Some(binding.id));
+                        assert_eq!(for_key(&app, KeyEvent::new(key.0, key.1)), Some(binding.id));
                     }
                 }
             }

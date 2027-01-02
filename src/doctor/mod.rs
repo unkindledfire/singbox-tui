@@ -158,7 +158,7 @@ fn report_ownership(report: &mut Report, ownership: RuntimeOwnership) {
         RuntimeOwnership::ExternalService { main_pid } => report.add(
             Status::Ok,
             "Core",
-            format!("External Service · {} · read-only in boxtui", service_label(main_pid)),
+            format!("External Service · {} · F4 service controls (root or polkit)", service_label(main_pid)),
             Some("Use systemctl status boxtui-core.service or journalctl -u boxtui-core.service. Stop the service with sudo systemctl stop boxtui-core.service."),
         ),
         RuntimeOwnership::Conflict { managed_pid, service_pid } => {
@@ -272,6 +272,23 @@ fn report_proxy_env(system: &System, report: &mut Report) {
             ),
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_tun_candidate(bytes: &[u8]) -> Result<()> {
+    let config = NetworkConfig::from_json(&crate::config::parse_native_json(bytes)?);
+    anyhow::ensure!(
+        !config.tun.is_empty() && !config.invalid_tun_address,
+        "Missing TUN or invalid TUN CIDR · check F2 Doctor"
+    );
+    let interfaces = linux::interfaces()?;
+    for prefix in config.tun.iter().flat_map(|t| &t.prefixes) {
+        anyhow::ensure!(
+            !interfaces.iter().any(|iface| prefix.overlaps(iface.prefix)),
+            "TUN address overlaps a local interface · choose another subnet"
+        );
+    }
+    Ok(())
 }
 
 fn report_tun(session: Session, config: &NetworkConfig, system: &System, report: &mut Report) {

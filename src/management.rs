@@ -58,7 +58,7 @@ pub enum Command {
     EditorFinished,
     EditorFailed(String),
     ToggleLan,
-    ToggleTun,
+    ToggleTun(Box<NetworkSettings>),
     ToggleTunOption(TunOption),
     SetNetwork(String),
     Diagnose,
@@ -313,7 +313,7 @@ pub async fn run(
                 let activity = match &request {
                     Command::ImportSubscription { .. } => Some("Importing subscription…"),
                     Command::ActivateProfile(_) | Command::EditorFinished => Some("Applying configuration…"),
-                    Command::ToggleTun | Command::ToggleLan | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Updating network settings…"),
+                    Command::ToggleTun(_) | Command::ToggleLan | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Updating network settings…"),
                     Command::CheckUpdate => Some("Checking for updates…"),
                     Command::InstallUpdate => Some("Updating sing-box…"),
                     Command::Rollback => Some("Rolling back configuration…"),
@@ -331,7 +331,7 @@ pub async fn run(
                     Command::EditorFinished => Some("Reload configuration"),
                     Command::InstallUpdate => Some("Install kernel"),
                     Command::Rollback => Some("Rollback"),
-                    Command::ToggleLan | Command::ToggleTun | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Update network"),
+                    Command::ToggleLan | Command::ToggleTun(_) | Command::ToggleTunOption(_) | Command::SetNetwork(_) => Some("Update network"),
                     _ => None,
                 };
                 match manager.dispatch(request).await {
@@ -577,11 +577,21 @@ impl Manager {
                 anyhow::bail!("{error}");
             }
             Command::ToggleLan => {
-                self.toggle_network(true).await?;
+                let before = self.network().await;
+                let mut next = before.clone();
+                next.allow_lan = !before.allow_lan;
+                self.apply_network_update(before, next).await?;
                 "LAN setting applied".into()
             }
-            Command::ToggleTun => {
-                self.toggle_network(false).await?;
+            Command::ToggleTun(expected) => {
+                let before = self.network().await;
+                ensure!(
+                    before == *expected,
+                    "Network settings changed · review TUN settings and retry"
+                );
+                let mut next = *expected;
+                next.tun = !before.tun;
+                self.apply_network_update(before, next).await?;
                 "TUN setting applied".into()
             }
             Command::ToggleTunOption(option) => {
@@ -1360,17 +1370,6 @@ impl Manager {
         Ok(())
     }
 
-    async fn toggle_network(&mut self, lan: bool) -> Result<()> {
-        let before = self.network().await;
-        let mut next = before.clone();
-        if lan {
-            next.allow_lan = !before.allow_lan;
-        } else {
-            next.tun = !before.tun;
-        }
-        self.apply_network_update(before, next).await
-    }
-
     async fn apply_network(&mut self, next: NetworkSettings) -> Result<()> {
         let before = self.network().await;
         self.apply_network_update(before, next).await
@@ -1392,7 +1391,11 @@ impl Manager {
         let store = Arc::clone(&self.store);
         let previous = self.rendered.clone();
         let (rendered, updates, settings) = background(move || {
-            if next.tun && !before.tun {
+            let enabling = next.tun && !before.tun;
+            if next.tun != before.tun || (next.tun && (next.tun_auto_route != before.tun_auto_route || next.tun_auto_redirect != before.tun_auto_redirect)) {
+                ensure!(!platform::remote_session(),"Use a local console for managed TUN route changes or the guarded service wizard");
+            }
+            if enabling {
                 platform::check_tun()?;
             }
             let raw = match &entry {
@@ -1412,6 +1415,8 @@ impl Manager {
             settings.preferences.update_network(&before, &next, raw)?;
             let mut updates = vec![file_update(settings.preferences_update()?)];
             let (rendered, baseline) = render_update(&settings, &store, entry.as_ref())?;
+            #[cfg(target_os="linux")]
+            if enabling { crate::doctor::check_tun_candidate(&rendered.bytes)?; }
             updates.extend(baseline);
             Ok((rendered, updates, settings))
         })

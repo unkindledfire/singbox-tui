@@ -214,7 +214,7 @@ pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let common: &[Hint] = &[
-        ("1–7 / [ ]", "Switch page"),
+        ("1–7 / [ ] / Tab", "Switch page"),
         ("j/k / ↑↓", "Move or scroll"),
         ("g/G / Home/End", "First or last"),
         (":", "Actions · search all commands"),
@@ -223,11 +223,11 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let local: &[Hint] = match app.page {
         Page::Dashboard => &[("↑↓ / Enter", "Run a Quick Start step")],
         Page::Proxies => &[
-            ("Tab / h/l / ←→", "Switch pane"),
+            ("h/l / ←→", "Switch pane"),
             ("/ / Esc", "Search or clear filter"),
         ],
         Page::Profiles => &[
-            ("Tab / h/l / ←→", "Switch pane"),
+            ("h/l / ←→", "Switch pane"),
             ("A", "New profile"),
             ("Delete", "Delete selected entry"),
         ],
@@ -464,7 +464,7 @@ mod tests {
                     Page::Proxies,
                     "Groups",
                     "Nodes",
-                    "Tab Switch pane",
+                    "h/l Switch pane",
                     "Enter Select",
                 ),
                 (

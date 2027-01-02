@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod control;
 mod kernel;
 pub(crate) mod ownership;
 mod process;
@@ -211,7 +213,7 @@ pub struct Ready {
 }
 
 pub async fn run(
-    mut settings: Settings,
+    settings: Settings,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
     mut shutdown: mpsc::Receiver<ExitMode>,
@@ -222,6 +224,21 @@ pub async fn run(
     process::initialize().context("initializing child process cleanup")?;
     #[cfg(target_os = "linux")]
     let _lock = state::RuntimeLock::acquire(&settings.runtime_dir)?;
+    let (mut supervisor, input) =
+        prepare_session(settings, events, runtime, ready, config_restored).await?;
+    let exit = supervisor
+        .drive(Arc::new(input), &mut commands, &mut shutdown)
+        .await;
+    supervisor.finish(exit).await
+}
+
+async fn prepare_session(
+    mut settings: Settings,
+    events: mpsc::Sender<Event>,
+    runtime: mpsc::Sender<Option<Endpoint>>,
+    ready: oneshot::Sender<Ready>,
+    config_restored: mpsc::UnboundedSender<Rendered>,
+) -> Result<(Supervisor, Input)> {
     #[cfg(target_os = "linux")]
     let runtime_dir = fs::canonicalize(&settings.runtime_dir)
         .await
@@ -301,11 +318,7 @@ pub async fn run(
         };
         supervisor.set_running(running, endpoint).await;
     }
-
-    let exit = supervisor
-        .drive(Arc::new(input), &mut commands, &mut shutdown)
-        .await;
-    supervisor.finish(exit).await
+    Ok((supervisor, input))
 }
 
 struct Supervisor {

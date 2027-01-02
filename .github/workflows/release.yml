@@ -106,6 +106,7 @@ jobs:
               if test -d "$DOCS/packaging/systemd"; then
                 mkdir -p "dist/$name/packaging/systemd"
                 cp "$DOCS/packaging/systemd/install-service.sh" \
+                  "$DOCS/packaging/systemd/enable-tun" \
                   "$DOCS/packaging/systemd/boxtui-core.service" "dist/$name/packaging/systemd/"
               fi
               tar -C dist -czf "dist/$name.tar.gz" "$name"
@@ -163,6 +164,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          ## v1.1.0 主要变化
+
+          - 在 TUI 按 `Ctrl+O` 打开代理子 Shell，输入 `exit` 返回原页面。仪表盘按 `c` 复制代理变量。
+          - **快捷键调整**　浏览时 `T` 专用于 TUN，`Alt+T` 确认后测速整组。`Tab` 翻页，`h/l` 切栏，`d/D` 确认断开单项或批量连接。
+          - 新增 `boxtui shell`、`status`、`start`、`stop`、`restart`，支持检查运行归属、后台管理与状态查询。
+          - `F4` 管理独立的 `boxtui-core.service` 并查看脱敏日志。临时 TUN 授权需管理员预装独立服务和可选助手，未确认时尝试自动停止服务。
+
+          ## 安装和升级
+
+          已安装用户可运行 `boxtui upgrade`。使用 Debian 软件包时请通过包管理器升级。
+
           Linux 与 WSL2 用户可运行[一键安装命令](https://github.com/unkindledfire/singbox-tui#30-秒快速开始)，或下载对应架构的压缩包。Debian 12/13 可在下载后用 `sudo apt install ./boxtui_<版本>_<架构>.deb` 安装，随后运行 `boxtui`。
 
           - amd64 与 arm64 均提供 GNU/Linux 压缩包和 `.deb`。本次产物通过 Debian 12/13 的启动和包生命周期检查。

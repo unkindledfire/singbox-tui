@@ -74,6 +74,36 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_address(&self) -> Option<std::net::SocketAddr> {
+        let ip = match self.base.host()? {
+            Host::Ipv4(addr) => IpAddr::V4(addr),
+            Host::Ipv6(addr) => IpAddr::V6(addr),
+            _ => return None,
+        };
+        ip.is_loopback().then_some(std::net::SocketAddr::new(
+            ip,
+            self.base.port_or_known_default()?,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn traffic(&self) -> Option<super::Traffic> {
+        let mut url = self.url(&["traffic"]).ok()?;
+        url.set_scheme("ws").ok()?;
+        let mut request = url.as_str().into_client_request().ok()?;
+        if let Some(auth) = self.auth.clone() {
+            request.headers_mut().insert(AUTHORIZATION, auth);
+        }
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(4096))
+            .max_frame_size(Some(4096));
+        let (mut stream, _) = connect_async_with_config(request, Some(config), false)
+            .await
+            .ok()?;
+        let message = stream.next().await?.ok()?;
+        serde_json::from_slice(&message.into_data()).ok()
+    }
     pub async fn readiness(&self) -> Result<()> {
         Client::new(self.clone())?.mode().await.map(drop)
     }

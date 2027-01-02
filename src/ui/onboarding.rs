@@ -54,6 +54,8 @@ enum Dialog {
 #[derive(Default)]
 pub(super) struct Flow {
     pub(super) owner: RuntimeOwnership,
+    pub(super) service_installed: bool,
+    pub(super) shell_env: Option<&'static str>,
     pub(super) mixed: Option<(SocketAddr, SocketAddr)>,
     pub(super) tun: bool,
     form: Import,
@@ -69,6 +71,7 @@ impl Flow {
     }
 
     pub(super) fn set_access(&mut self, mixed: Option<(SocketAddr, SocketAddr)>, tun: bool) {
+        self.shell_env = mixed.map(|(_, host)| crate::proxy_shell::inherited(host));
         self.mixed = mixed;
         self.tun = tun;
     }
@@ -114,9 +117,7 @@ impl App {
             );
             return Action::Continue;
         };
-        let command = format!(
-            "export http_proxy=http://{host}\nexport https_proxy=http://{host}\nexport all_proxy=socks5h://{host}"
-        );
+        let command = crate::proxy_shell::exports(host);
         self.flow.dialog = Some(Dialog::Shell(command.clone()));
         Action::CopyProxy(command)
     }

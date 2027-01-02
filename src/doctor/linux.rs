@@ -194,7 +194,7 @@ fn read_ipv6(interface: &str) -> Option<bool> {
     }
 }
 
-fn interfaces() -> io::Result<Vec<NetworkInterface>> {
+pub(super) fn interfaces() -> io::Result<Vec<NetworkInterface>> {
     let mut head = std::ptr::null_mut();
     // getifaddrs returns a list owned by the caller on success.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {

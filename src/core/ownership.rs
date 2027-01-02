@@ -86,6 +86,41 @@ pub async fn detect(runtime: &Path) -> RuntimeOwnership {
 }
 
 pub async fn external_service() -> ExternalService {
+    service_snapshot().await.state
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    pub state: ExternalService,
+    pub installed: bool,
+    pub active: bool,
+}
+
+impl ServiceSnapshot {
+    const ABSENT: Self = Self {
+        state: ExternalService::Inactive,
+        installed: false,
+        active: false,
+    };
+
+    #[cfg(target_os = "linux")]
+    const UNKNOWN: Self = Self {
+        state: ExternalService::Unknown,
+        ..Self::ABSENT
+    };
+
+    #[cfg(any(target_os = "linux", test))]
+    fn parse(properties: &str) -> Self {
+        let state = parse_service(properties);
+        Self {
+            state,
+            installed: properties.lines().any(|line| line == "LoadState=loaded"),
+            active: properties.lines().any(|line| line == "ActiveState=active"),
+        }
+    }
+}
+
+pub async fn service_snapshot() -> ServiceSnapshot {
     #[cfg(target_os = "linux")]
     {
         use std::{io::ErrorKind, process::Stdio, time::Duration};
@@ -93,8 +128,8 @@ pub async fn external_service() -> ExternalService {
         // sd_booted() uses the same directory to identify a booted systemd system.
         match tokio::fs::metadata("/run/systemd/system").await {
             Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return ExternalService::Inactive,
-            _ => return ExternalService::Unknown,
+            Err(error) if error.kind() == ErrorKind::NotFound => return ServiceSnapshot::ABSENT,
+            _ => return ServiceSnapshot::UNKNOWN,
         }
 
         let output = tokio::process::Command::new("systemctl")
@@ -110,20 +145,21 @@ pub async fn external_service() -> ExternalService {
                 EXTERNAL_UNIT,
             ])
             .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+            .env_remove("SYSTEMD_BUS_ADDRESS")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .output();
         match tokio::time::timeout(Duration::from_secs(2), output).await {
             Ok(Ok(output)) if output.status.success() => std::str::from_utf8(&output.stdout)
-                .map(parse_service)
-                .unwrap_or(ExternalService::Unknown),
-            _ => ExternalService::Unknown,
+                .map(ServiceSnapshot::parse)
+                .unwrap_or(ServiceSnapshot::UNKNOWN),
+            _ => ServiceSnapshot::UNKNOWN,
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        ExternalService::Inactive
+        ServiceSnapshot::ABSENT
     }
 }
 
@@ -169,6 +205,13 @@ fn parse_service(properties: &str) -> ExternalService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_service_remains_identifiable_when_stopped() {
+        let snapshot = ServiceSnapshot::parse("LoadState=loaded\nActiveState=inactive\nMainPID=0");
+        assert!(snapshot.installed && !snapshot.active);
+        assert_eq!(snapshot.state, ExternalService::Inactive);
+    }
 
     #[test]
     fn detects_active_and_transitional_units() {

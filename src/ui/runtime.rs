@@ -324,9 +324,16 @@ impl Runtime {
             }
             Id::TestGroup => {
                 if let Some(group) = self.group() {
-                    return Action::Runtime(Command::Delay {
-                        nodes: group.nodes.iter().map(|node| node.name.clone()).collect(),
-                    });
+                    return Action::Confirm(
+                        format!(
+                            "Test group {} ({} nodes)?",
+                            display_label(&group.name, self.privacy),
+                            group.nodes.len()
+                        ),
+                        Command::Delay {
+                            nodes: group.nodes.iter().map(|node| node.name.clone()).collect(),
+                        },
+                    );
                 }
             }
             _ => unreachable!("expected proxy action"),
@@ -713,6 +720,23 @@ impl ConnectionView {
         self.shown.snapshot.connections.get(index)
     }
 
+    pub(super) fn is_active(&self, id: &str) -> bool {
+        self.pending
+            .as_ref()
+            .unwrap_or(&self.shown)
+            .snapshot
+            .connections
+            .iter()
+            .any(|c| c.id == id)
+    }
+
+    pub(super) fn retain_active(&self, ids: &mut Vec<String>) {
+        let current = self.pending.as_ref().unwrap_or(&self.shown);
+        let active: std::collections::HashSet<_> =
+            current.snapshot.connections.iter().map(|c| &c.id).collect();
+        ids.retain(|id| active.contains(id));
+    }
+
     pub(super) fn active(&self) -> usize {
         self.pending
             .as_ref()
@@ -733,11 +757,9 @@ impl ConnectionView {
     }
 
     pub(super) fn can_disconnect_filtered(&self) -> bool {
-        !self.search.query.trim().is_empty()
-            && self
-                .order
-                .iter()
-                .any(|&index| !self.shown.snapshot.connections[index].id.is_empty())
+        self.order
+            .iter()
+            .any(|&index| !self.shown.snapshot.connections[index].id.is_empty())
     }
 
     pub fn key(&mut self, code: KeyCode) -> Action {
@@ -753,7 +775,7 @@ impl ConnectionView {
         Action::Continue
     }
 
-    pub(super) fn action(&mut self, id: Id) -> Action {
+    pub(super) fn action(&mut self, id: Id, private: bool) -> Action {
         match id {
             Id::SortConnections => {
                 let before = self.selected().map(|connection| connection.id.clone());
@@ -769,36 +791,47 @@ impl ConnectionView {
                 }
             }
             Id::Disconnect => {
-                if let Some(connection) = self.selected() {
-                    return Action::Runtime(Command::Disconnect(Some(connection.id.clone())));
+                if let Some(connection) = self.selected().filter(|c| !c.id.is_empty()) {
+                    return Action::Confirm(
+                        format!(
+                            "Disconnect {}?",
+                            elide(&display_target(connection, private), 48)
+                        ),
+                        Command::Disconnect(Some(connection.id.clone())),
+                    );
                 }
             }
-            Id::DisconnectAll => {
-                return Action::Confirm(
-                    "Disconnect all active connections?",
-                    Command::Disconnect(None),
-                );
-            }
-            Id::DisconnectFiltered if self.can_disconnect_filtered() => {
+            Id::DisconnectAll | Id::DisconnectFiltered => {
+                let all = id == Id::DisconnectAll || self.search.query.trim().is_empty();
                 let mut seen = std::collections::HashSet::new();
-                let ids: Vec<_> = self
-                    .order
-                    .iter()
-                    .map(|&index| &self.shown.snapshot.connections[index].id)
-                    .filter(|id| !id.is_empty() && seen.insert(*id))
-                    .cloned()
-                    .collect();
+                let connections = &self.shown.snapshot.connections;
+                let unique = |index: usize| {
+                    let id = &connections[index].id;
+                    (!id.is_empty() && seen.insert(id)).then(|| id.clone())
+                };
+                let ids: Vec<_> = if all {
+                    (0..connections.len()).filter_map(unique).collect()
+                } else {
+                    self.order.iter().copied().filter_map(unique).collect()
+                };
+                if ids.is_empty() {
+                    return Action::Continue;
+                }
                 let label = if ids.len() == 1 {
                     "connection"
                 } else {
                     "connections"
                 };
-                return Action::ConfirmOwned(
-                    format!("Disconnect {} matching {label}?", ids.len()),
+                return Action::Confirm(
+                    format!(
+                        "Disconnect {} {} {label}?",
+                        if all { "ALL" } else { "matching" },
+                        ids.len()
+                    ),
                     Command::DisconnectMany(ids),
                 );
             }
-            Id::DisconnectFiltered => (),
+
             _ => unreachable!("expected connection action"),
         }
         Action::Continue
@@ -1495,22 +1528,22 @@ mod tests {
         view.update(snapshot(vec![z, a]), Instant::now());
 
         assert_eq!(view.selected().unwrap().id, "z");
-        view.action(Id::SortConnections); // total
+        view.action(Id::SortConnections, false); // total
         assert_eq!(view.order, [1, 0]);
         assert_eq!(view.selected().unwrap().id, "z");
         for _ in 0..3 {
-            view.action(Id::SortConnections); // age, rate, rule
+            view.action(Id::SortConnections, false); // age, rate, rule
         }
         assert!(view.sort == ConnectionSort::Rule);
         assert_eq!(view.order, [0, 1]);
-        view.action(Id::SortConnections);
+        view.action(Id::SortConnections, false);
         assert!(view.sort == ConnectionSort::Target);
         assert_eq!(view.order, [1, 0]);
         assert_eq!(view.selected().unwrap().id, "z");
     }
 
     #[test]
-    fn filtered_confirmation_freezes_matching_ids_and_requires_a_query() {
+    fn disconnect_confirmation_freezes_all_or_matching_ids() {
         let mut view = ConnectionView::default();
         let time = Instant::now();
         view.update(
@@ -1520,30 +1553,29 @@ mod tests {
             ]),
             time,
         );
-        assert!(!view.can_disconnect_filtered());
-        assert!(matches!(
-            view.action(Id::DisconnectFiltered),
-            Action::Continue
-        ));
+        assert!(view.can_disconnect_filtered());
+        assert!(
+            matches!(view.action(Id::DisconnectFiltered, false), Action::Confirm(_, Command::DisconnectMany(ids)) if ids == ["first", "second"])
+        );
         for ch in "z".chars() {
             view.search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         assert!(matches!(
-            view.action(Id::DisconnectFiltered),
+            view.action(Id::DisconnectFiltered, false),
             Action::Continue
         ));
         view.key(KeyCode::Esc);
         for ch in "a.ex".chars() {
             view.search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        let confirm = view.action(Id::DisconnectFiltered);
+        let confirm = view.action(Id::DisconnectFiltered, false);
         view.update(
             snapshot(vec![connection("new", "a.example.test", 0)]),
             time + Duration::from_secs(1),
         );
         assert!(matches!(
             confirm,
-            Action::ConfirmOwned(message, Command::DisconnectMany(ids))
+            Action::Confirm(message, Command::DisconnectMany(ids))
             if message.contains("1") && ids == ["first"]
         ));
     }

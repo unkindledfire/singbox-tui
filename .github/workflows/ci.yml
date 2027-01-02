@@ -44,6 +44,8 @@ jobs:
       - name: Bundle the CLI and unit test executable
         run: |
           cargo +stable build --locked --bin boxtui
+          python3 tests/control-smoke.py target/debug/boxtui
+          python3 tests/tun-helper.py
           cargo +stable test --locked --no-run --message-format=json > "$RUNNER_TEMP/boxtui-test-artifacts.json"
           test_binary=$(python3 -c '
           import json, sys

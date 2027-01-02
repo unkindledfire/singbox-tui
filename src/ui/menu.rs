@@ -19,6 +19,8 @@ use crate::core::{ExitMode, KernelState, NoticeLevel};
 type Entry = (&'static str, fn(&mut App) -> Action);
 
 pub(super) enum Menu {
+    Service(Option<super::service_panel::Journal>),
+    Tun(String),
     Palette { query: String, cursor: Cursor },
     List { entries: Vec<Entry>, cursor: Cursor },
     Quit { legacy_stop: bool },
@@ -44,6 +46,14 @@ impl Menu {
 
     pub fn hints(&self, can_detach: bool) -> &'static [Hint] {
         match self {
+            Self::Service(_) => &[
+                ("L", "Logs"),
+                ("s", "Start"),
+                ("r", "Restart"),
+                ("x", "Stop"),
+                ("Esc", "Back"),
+            ],
+            Self::Tun(_) => &[("Esc", "Cancel"), ("F2", "Doctor")],
             Self::Quit { .. } if can_detach => &[
                 ("Enter/b", "Detach"),
                 ("x", "Stop & quit"),
@@ -72,7 +82,9 @@ impl Menu {
 
     pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, app: &App) {
         let (title, height) = match self {
-            Self::Quit { legacy_stop } => (" Exit boxtui ", 6 + u16::from(*legacy_stop)),
+            Self::Service(_) => (" boxtui-core.service · systemd ", 18),
+            Self::Tun(_) => (" TUN · Authorization ", 15),
+            Self::Quit { legacy_stop } => (" Exit boxtui ", 7 + u16::from(*legacy_stop)),
             Self::Palette { .. } => (" Actions ", 16),
             Self::List { entries, .. } => (" Kernel maintenance ", entries.len() as u16 + 2),
         };
@@ -84,21 +96,96 @@ impl Menu {
         }
         let row = |i: usize| Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
         match self {
-            Self::Quit { legacy_stop } => {
-                let primary = if app.can_detach() {
-                    "[Enter/b] Detach (keep sing-box running)"
-                } else {
-                    "Background detach is unavailable for this session."
+            Self::Service(journal) => {
+                use crate::core::ownership::RuntimeOwnership as Owner;
+                let state = match app.flow.owner {
+                    Owner::ExternalService { main_pid } => format!(
+                        "Active · PID {} · [r] Restart   [x] Stop",
+                        main_pid.map_or_else(|| "pending".into(), |p| p.to_string())
+                    ),
+                    Owner::Stopped
+                        if matches!(app.state, KernelState::Stopped | KernelState::Failed) =>
+                    {
+                        if app.flow.service_installed {
+                            "Inactive · [s] Start".into()
+                        } else {
+                            "Unit not installed or systemd unavailable".into()
+                        }
+                    }
+                    _ => "Control blocked · check ownership with F2".into(),
                 };
-                let lines = [primary, "[x] Stop kernel & quit", "[Esc] Cancel"];
-                let migration = legacy_stop.then_some("Stop and quit moved from s to x.");
+                let labels = [
+                    state.as_str(),
+                    "[L] Toggle live journal   [Esc] Back",
+                    "Control requires root or polkit · logs use journal permissions",
+                ];
+                for (i, line) in labels.iter().take(inner.height.into()).enumerate() {
+                    frame.render_widget(
+                        Line::styled(elide(line, inner.width), Theme::key()),
+                        row(i),
+                    );
+                }
+                if let Some(log) = journal {
+                    let rows = usize::from(inner.height.saturating_sub(3));
+                    for (i, text) in log
+                        .lines
+                        .iter()
+                        .skip(log.lines.len().saturating_sub(rows))
+                        .enumerate()
+                    {
+                        frame.render_widget(Line::raw(elide(text, inner.width)), row(i + 3));
+                    }
+                }
+            }
+            Self::Tun(reason) => {
+                let text = format!(
+                    "{reason}\n\nManaged TUN requires /dev/net/tun and CAP_NET_ADMIN.\nUse the local console or [Ctrl+O] for a proxy shell.\n\nAuthorized alternative · stop the managed kernel first.\nStart the administrator's TUN service with its own config:\n/etc/boxtui-core/config.json (can replace default routes).\n[s] sudo   [p] pkexec   [F2] Doctor   [Esc] Cancel\nRequires installed enable-tun helper. No permanent grants."
+                );
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(text)
+                        .wrap(ratatui::widgets::Wrap { trim: false }),
+                    inner,
+                );
+            }
+            Self::Quit { legacy_stop } => {
+                let pid = if let KernelState::Running { pid, .. } = app.state {
+                    pid.to_string()
+                } else {
+                    "pending".into()
+                };
+                let mixed = app.flow.mixed.map_or_else(
+                    || "unavailable".into(),
+                    |(_, host)| {
+                        if app.privacy_mask {
+                            "[hidden]".into()
+                        } else {
+                            host.to_string()
+                        }
+                    },
+                );
+                let status = format!(
+                    "sing-box · PID {pid}   Mixed {mixed}   TUN {}",
+                    if app.flow.tun { "On" } else { "Off" }
+                );
+                let detach = app.can_detach();
+                let primary = if detach {
+                    "[Enter/b] Detach to Background (Keep Running)"
+                } else {
+                    "Background detach unavailable"
+                };
+                let lines = [
+                    status.as_str(),
+                    primary,
+                    "[x] Stop kernel & quit",
+                    "[Esc] Cancel",
+                ];
                 for (i, text) in lines
                     .into_iter()
-                    .chain(migration)
+                    .chain(legacy_stop.then_some("Stop and quit moved from s to x."))
                     .take(inner.height.into())
                     .enumerate()
                 {
-                    frame.render_widget(Line::raw(elide(text, inner.width)), row(i));
+                    render_entry(frame, row(i), text, if detach { i == 1 } else { i == 3 });
                 }
             }
             Self::Palette { query, cursor } => {
@@ -217,11 +304,45 @@ impl App {
             return Action::Continue;
         }
         match self.menu.take() {
+            Some(Menu::Service(journal)) => {
+                use crate::service::Operation;
+                match key.code {
+                    KeyCode::Char('s') if press => return self.service_action(Operation::Start),
+                    KeyCode::Char('x') if press => return self.service_action(Operation::Stop),
+                    KeyCode::Char('r') if press => return self.service_action(Operation::Restart),
+                    KeyCode::Char('L') if press => {
+                        self.menu = Some(Menu::Service(
+                            journal.is_none().then(super::service_panel::Journal::start),
+                        ))
+                    }
+                    _ => self.menu = Some(Menu::Service(journal)),
+                }
+            }
+            Some(Menu::Tun(reason)) => match key.code {
+                KeyCode::F(2) if press => return Id::Doctor.dispatch(self),
+                KeyCode::Char('s' | 'p') if press => {
+                    if self.read_only()
+                        || !matches!(self.state, KernelState::Stopped | KernelState::Failed)
+                    {
+                        self.notify(
+                            NoticeLevel::Warning,
+                            "Stop the current kernel first · F2 Doctor".into(),
+                        );
+                    } else {
+                        let message = "Start administrator TUN service? Routes may change. Confirm connectivity within 30s or service stops. [y] Confirm · Enter cancels";
+                        let task = super::TerminalTask::Authorize(key.code == KeyCode::Char('p'));
+                        self.confirm = Some((message.into(), Action::Terminal(task)));
+                    }
+                }
+                KeyCode::Enter if press => (),
+                _ => self.menu = Some(Menu::Tun(reason)),
+            },
             Some(Menu::Quit { mut legacy_stop }) => {
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('b') if press && self.can_detach() => {
                         return Action::Quit(ExitMode::Detach);
                     }
+                    KeyCode::Enter if press => return Action::Continue,
                     KeyCode::Char('x') if press => {
                         return Action::Quit(if self.read_only() {
                             ExitMode::Detach

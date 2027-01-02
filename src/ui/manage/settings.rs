@@ -206,7 +206,7 @@ impl Management {
                     title: "Network settings".into(),
                     input: FormInput { text, cursor },
                     kind: FormKind::Network,
-                    save_focused: false,
+                    focus: super::Focus::Text,
                     masked: false,
                 });
             }
@@ -241,7 +241,7 @@ impl Management {
                         ));
                         return Action::Continue;
                     }
-                    Setting::Tun => Command::ToggleTun,
+                    Setting::Tun => Command::ToggleTun(Box::new(self.snapshot.network.clone())),
                     Setting::AutoRoute => Command::ToggleTunOption(TunOption::AutoRoute),
                     Setting::AutoRedirect => Command::ToggleTunOption(TunOption::AutoRedirect),
                     Setting::FilterIpv6 => Command::ToggleTunOption(TunOption::FilterIpv6),

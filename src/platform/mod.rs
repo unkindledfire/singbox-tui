@@ -37,6 +37,12 @@ impl SystemProxy {
     }
 }
 
+pub fn remote_session() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
 pub fn check_tun() -> Result<()> {
     tun_permission()
 }

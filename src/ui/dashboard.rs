@@ -25,7 +25,8 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
         draw_service(frame, area, app);
         return;
     }
-    let (access, area) = split_top(area, 1);
+    let show_env = app.flow.mixed.is_some() && running && !app.privacy_mask && !app.flow_active();
+    let (access, area) = split_top(area, if show_env { 2 } else { 1 });
     draw_access(frame, access, app);
     let snapshot = &app.management.snapshot;
     let quota_count = snapshot
@@ -92,7 +93,7 @@ pub(super) fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_service(frame: &mut Frame<'_>, area: Rect, app: &App) {
     use crate::core::ownership::{EXTERNAL_UNIT, RuntimeOwnership};
-    let inner = panel(frame, area, " Access · Read-only ");
+    let inner = panel(frame, area, " Access · Read-only config · F4 Service ");
     let active = matches!(app.flow.owner, RuntimeOwnership::ExternalService { .. });
     let mut lines = vec![
         Line::styled(app.flow.owner.label(), Theme::WARN),
@@ -108,7 +109,10 @@ fn draw_service(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if active {
         lines.push(Line::raw(format!("sudo systemctl restart {EXTERNAL_UNIT}")));
     }
-    lines.push(Line::styled("F2 Doctor   q Exit TUI", Theme::key()));
+    lines.push(Line::styled(
+        "F4 Service & logs   F2 Doctor   q Exit TUI",
+        Theme::key(),
+    ));
     frame.render_widget(
         ratatui::widgets::Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
         inner,
@@ -132,8 +136,17 @@ fn draw_access(frame: &mut Frame<'_>, area: Rect, app: &App) {
             } else {
                 format!("Mixed {bind}")
             }));
-            if !app.privacy_mask {
-                line.push_span(Span::styled("  [c] Copy shell command", Theme::key()));
+            if !app.privacy_mask && area.height > 1 {
+                frame.render_widget(
+                    Line::styled(
+                        format!(
+                            " Shell Env  {}   [c] Copy Env   [Ctrl+O] Spawn Proxy Shell",
+                            app.flow.shell_env.unwrap_or("Unverified")
+                        ),
+                        Theme::key(),
+                    ),
+                    Rect::new(area.x, area.y + 1, area.width, 1),
+                );
             }
         } else if !app.flow.tun {
             line.push_span(Span::styled("Mixed unverified · F2 Doctor", Theme::WARN));
